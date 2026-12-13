@@ -1,0 +1,246 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-model-cache
+  namespace: argocd
+  annotations:
+    # Wave 5: after the EFS CSI driver (1) and the bucket and file system (3).
+    # In practice the label below is what orders it: upload-model.sh sets it
+    # only once the model is in S3 and the file system exists.
+    argocd.argoproj.io/sync-wave: "5"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: model-store
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    # Matrix: one Application per cluster (the cluster generator), with the
+    # model parameters from config/model.yaml merged in.
+    - matrix:
+        generators:
+          - clusters:
+              # Gated like mlops-platform's mlops-model=available. The label means
+              # "the model is in S3 and the EFS file system exists", and
+              # scripts/upload-model.sh sets it - together with the
+              # llm-efs-file-system-id annotation this template needs - as its last
+              # step. Before that there is nothing for this Application to do, and
+              # no file system ID to template the PersistentVolume with.
+              selector:
+                matchLabels:
+                  argocd.argoproj.io/secret-type: cluster
+                  llm-model: available
+              values:
+                region: '{{index .metadata.labels "region"}}'
+                fileSystemId: '{{index .metadata.annotations "llm-efs-file-system-id"}}'
+                # Platform-owned (terraform/llm-workload-irsa.tf), written by its
+                # bootstrap.sh / upgrade.sh.
+                loaderRoleArn: '{{index .metadata.annotations "llm-model-loader-role-arn"}}'
+          # config/model.yaml: what is staged and served, defined once. Its
+          # top-level keys (bucket, serving, models) arrive as template
+          # parameters beside the cluster generator's (name, server,
+          # metadata, values) - no name in common.
+          - git:
+              repoURL: https://github.com/Beem0807/llm-inference-platform.git
+              revision: main
+              files:
+                - path: config/model.yaml
+  template:
+    metadata:
+      name: 'llm-model-cache-{{.nameNormalized}}'
+      # Removing the label deletes the Application; this makes that delete the
+      # PersistentVolume, the claim and the Job with it rather than orphan them.
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: model-store
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-model-cache
+          values: |
+            resources:
+
+              # ── The shared volume ────────────────────────────────────────────
+              # Static, not dynamically provisioned: the file system already
+              # exists (Crossplane, model-store-aws.yaml) and every pod mounts
+              # the same tree, so there is no per-claim access point to create.
+              # That is also why the EFS CSI driver runs without its controller.
+              #
+              # Retain: deleting the claim must never delete model files. The
+              # file system's lifetime is the FileSystem resource's, not this
+              # PV's.
+              #
+              # The capacity is required by the API and ignored by EFS, which
+              # grows with what is written.
+              - apiVersion: v1
+                kind: PersistentVolume
+                metadata:
+                  name: llm-models
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "0"
+                spec:
+                  capacity:
+                    storage: 5Gi
+                  volumeMode: Filesystem
+                  accessModes:
+                    - ReadWriteMany
+                  persistentVolumeReclaimPolicy: Retain
+                  # Empty on both sides so no default StorageClass (the
+                  # platform's gp3) claims it, and the claim binds only here.
+                  storageClassName: ""
+                  claimRef:
+                    namespace: llm-serving
+                    name: llm-models
+                  csi:
+                    driver: efs.csi.aws.com
+                    volumeHandle: {{ .values.fileSystemId }}
+
+              - apiVersion: v1
+                kind: PersistentVolumeClaim
+                metadata:
+                  name: llm-models
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "0"
+                spec:
+                  accessModes:
+                    - ReadWriteMany
+                  storageClassName: ""
+                  volumeName: llm-models
+                  resources:
+                    requests:
+                      storage: 5Gi
+
+              # ── S3 → EFS ─────────────────────────────────────────────────────
+              # The only AWS identity in llm-serving. The platform's role trusts
+              # exactly this namespace/name pair and can only read buckets named
+              # nabeem-llm-*.
+              - apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: model-loader
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "0"
+                    eks.amazonaws.com/role-arn: {{ .values.loaderRoleArn }}
+
+              # One Job per entry in config/model.yaml's `models` - staging,
+              # not serving. The name is derived from the entry's key and
+              # revision, so adding a model (or a new revision) in Git renders
+              # a new Job, which ArgoCD creates; removing an entry prunes its
+              # Job (a Job's pod template is immutable, so a new name is also
+              # the only way to change one). The files it copied stay on EFS.
+              # Nothing watches S3: Git decides what is staged.
+              #
+              # No ttlSecondsAfterFinished: ArgoCD would see the deleted Job as
+              # missing and run it again.
+              #
+              # Copies into <revision>.partial and renames at the end, so the
+              # workers' wait-for-model init container never sees a half-copied
+              # model: the _COMPLETE marker only appears in the final directory.
+              # Through the platform's S3 gateway endpoint, so the copy pays no
+              # NAT charge.
+            {{- range $name, $m := .models }}
+              - apiVersion: batch/v1
+                kind: Job
+                metadata:
+                  # e.g. model-cache-qwen3-0-6b-c1899de2
+                  name: model-cache-{{ $name | replace "." "-" }}-{{ $m.revision | trunc 8 }}
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "1"
+                spec:
+                  backoffLimit: 4
+                  # Covers waiting for the upload as well as the copy.
+                  activeDeadlineSeconds: 7200
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: model-cache
+                        llm-inference/model: {{ $name }}
+                    spec:
+                      serviceAccountName: model-loader
+                      restartPolicy: OnFailure
+                      # A batch job: the platform's workload pool, by the same
+                      # placement rule as the inference pods.
+                      nodeSelector:
+                        app: workload
+                      tolerations:
+                        - key: app
+                          operator: Equal
+                          value: workload
+                          effect: NoSchedule
+                      containers:
+                        - name: copy
+                          image: amazon/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
+                          command: ["/bin/bash", "-c"]
+                          args:
+                            - |
+                              set -euo pipefail
+                              dest="/models/${MODEL_DIR}"
+                              if [[ -f "${dest}/_COMPLETE" ]]; then
+                                echo "Already on EFS: ${dest}"
+                                exit 0
+                              fi
+                              # Wait for the upload rather than fail: merging
+                              # the config/model.yaml change before running
+                              # upload-model.sh is fine. The Job's deadline
+                              # bounds the wait.
+                              until aws s3api head-object --bucket "${BUCKET}" \
+                                  --key "${S3_PREFIX}/_COMPLETE" >/dev/null 2>&1; do
+                                echo "Waiting for s3://${BUCKET}/${S3_PREFIX}/_COMPLETE - run scripts/upload-model.sh"
+                                sleep 30
+                              done
+                              rm -rf "${dest}.partial"
+                              mkdir -p "${dest}.partial"
+                              aws s3 sync "s3://${BUCKET}/${S3_PREFIX}/" "${dest}.partial/" \
+                                --exclude "_COMPLETE" --no-progress
+                              echo "${REVISION}" > "${dest}.partial/_COMPLETE"
+                              rm -rf "${dest}"
+                              mv "${dest}.partial" "${dest}"
+                              ls -la "${dest}"
+                          env:
+                            - name: AWS_REGION
+                              value: {{ $.values.region }}
+                            # All from config/model.yaml, the same values
+                            # scripts/upload-model.sh uploaded with and the
+                            # serving graph loads from.
+                            - name: BUCKET
+                              value: {{ $.bucket }}
+                            - name: REVISION
+                              value: "{{ $m.revision }}"
+                            - name: S3_PREFIX
+                              value: {{ $name }}/{{ $m.revision }}
+                            - name: MODEL_DIR
+                              value: {{ $name }}/{{ $m.revision }}
+                          resources:
+                            requests:
+                              cpu: 250m
+                              memory: 512Mi
+                            limits:
+                              memory: 1Gi
+                          volumeMounts:
+                            - name: models
+                              mountPath: /models
+                      volumes:
+                        - name: models
+                          persistentVolumeClaim:
+                            claimName: llm-models
+            {{- end }}
+      destination:
+        server: '{{.server}}'
+        namespace: llm-serving
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

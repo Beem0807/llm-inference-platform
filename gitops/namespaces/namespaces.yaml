@@ -1,0 +1,90 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-namespaces
+  namespace: argocd
+  annotations:
+    # Wave -1, the platform's convention: every namespace exists before anything
+    # tries to deploy into one.
+    argocd.argoproj.io/sync-wave: "-1"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: namespaces
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-namespaces-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: namespaces
+    spec:
+      project: llm
+      source:
+        # The platform's namespace chart, not a copy.
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/namespaces
+        helm:
+          releaseName: llm-namespaces
+          values: |
+            global:
+              labels:
+                app.kubernetes.io/part-of: llm-inference-platform
+                app.kubernetes.io/managed-by: argocd
+              annotations: {}
+              resourceQuota: {}
+
+            # Created here rather than in the platform's shared namespace list,
+            # which every EKS deployment gets. Must match the destinations in
+            # the platform's optional/llm/llm-project.yaml - scripts/verify.py
+            # checks every Application in this repo against the same list.
+            namespaces:
+              # NVIDIA GPU Operator. Its operands (device plugin, DCGM exporter,
+              # validator) need host access, which is why NVIDIA's own install
+              # docs label this namespace privileged.
+              - name: gpu-operator
+                labels:
+                  app.kubernetes.io/component: gpu-operator
+                  pod-security.kubernetes.io/enforce: privileged
+
+              # Dynamo operator and Grove - the control plane for inference
+              # graphs. Kept apart from the workloads they manage.
+              - name: dynamo-system
+                labels:
+                  app.kubernetes.io/component: inference-control-plane
+
+              # KAI Scheduler, on the namespace its chart and docs assume. It
+              # creates a second namespace of its own,
+              # kai-resource-reservation, for GPU-sharing reservation pods.
+              - name: kai-scheduler
+                labels:
+                  app.kubernetes.io/component: scheduler
+
+              # The inference graph (frontend, router, prefill and decode
+              # workers, Planner, Mooncake) and its model cache (the Crossplane
+              # S3 bucket and EFS file system, the volume claim and the copy
+              # Job). The inference pods sit behind the public ingress and hold
+              # no AWS identity: they read weights from EFS. The one AWS
+              # identity in the namespace is the copy Job's read-only S3 role,
+              # trusted by its ServiceAccount alone.
+              - name: llm-serving
+                labels:
+                  app.kubernetes.io/component: serving
+      destination:
+        server: '{{.server}}'
+        namespace: argocd
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

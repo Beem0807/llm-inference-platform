@@ -1,0 +1,74 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-kai-scheduler
+  namespace: argocd
+  annotations:
+    # Wave 1, alongside Grove, before the Dynamo operator (2).
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: scheduler
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-kai-scheduler-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: scheduler
+    spec:
+      project: llm
+      source:
+        # The gang scheduler behind Grove's PodGangs. It schedules only pods
+        # that ask for it by schedulerName - the Dynamo operator injects that
+        # into inference pods - so every other pod in the cluster keeps
+        # kube-scheduler.
+        #
+        # Pinned to the version dynamo-platform 1.7.1 bundles (v0.17.0), not
+        # KAI's latest (compatibility.md, finding 3).
+        repoURL: ghcr.io/kai-scheduler/kai-scheduler
+        chart: kai-scheduler
+        targetRevision: v0.17.0
+        helm:
+          releaseName: kai-scheduler
+          values: |
+            global:
+              # Applies to the operator, the four hook Jobs, AND - through the
+              # kai-config Config the post-install Job applies - to the
+              # scheduler, binder and admission pods the operator creates at
+              # runtime. Checked by rendering the chart.
+              nodeSelector:
+                app: core
+              tolerations:
+                - key: app
+                  operator: Equal
+                  value: core
+                  effect: NoSchedule
+
+              # Left false on purpose. It enables node-scale-adjuster, which
+              # exists only for fractional GPU sharing (requests carried in
+              # annotations, invisible to Karpenter). Whole-GPU requests like
+              # ours are ordinary pod resources, which KAI documents as working
+              # with Karpenter unchanged (docs/gpu-sharing/autoscaling).
+              clusterAutoscaling: false
+      destination:
+        server: '{{.server}}'
+        namespace: kai-scheduler
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+          # The chart's SchedulingShard and Queues are instances of CRDs the
+          # same sync installs.
+          - SkipDryRunOnMissingResource=true

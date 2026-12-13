@@ -1,0 +1,408 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-serving-qwen3
+  namespace: argocd
+  annotations:
+    # Wave 10: after the Dynamo operator (2), whose init container installs the
+    # DynamoGraphDeployment CRD this manifest needs.
+    argocd.argoproj.io/sync-wave: "10"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: serving
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    # Matrix: one Application per cluster (the cluster generator), with the
+    # model parameters from config/model.yaml merged in.
+    - matrix:
+        generators:
+          - clusters:
+              # The on/off switch for the GPU spend, same pattern as mlops-platform's
+              # mlops-model=available gate. With the label, the Application exists and
+              # the graph runs on 4 GPU nodes. Remove the label and the ApplicationSet
+              # deletes the Application; the finalizer below then deletes the DGD, and
+              # Karpenter removes the empty GPU nodes 10 minutes later.
+              #
+              # A gate on the generator rather than a patch on the Application: the
+              # ApplicationSet controller owns the generated Application and would
+              # revert any hand edit to its sync policy.
+              #
+              #   kubectl label secret -n argocd -l argocd.argoproj.io/secret-type=cluster llm-serving=enabled
+              #   kubectl label secret -n argocd -l argocd.argoproj.io/secret-type=cluster llm-serving-
+              #
+              # Also requires llm-model=available (set by scripts/upload-model.sh):
+              # without the model cache there is no volume to mount, and the pods
+              # would sit in ContainerCreating on four GPU nodes.
+              selector:
+                matchLabels:
+                  argocd.argoproj.io/secret-type: cluster
+                  llm-serving: enabled
+                  llm-model: available
+          # config/model.yaml: what is staged and served, defined once. Its
+          # top-level keys (bucket, serving, models) arrive as template
+          # parameters beside the cluster generator's (name, server,
+          # metadata, values) - no name in common.
+          - git:
+              repoURL: https://github.com/Beem0807/llm-inference-platform.git
+              revision: main
+              files:
+                - path: config/model.yaml
+  template:
+    metadata:
+      name: 'llm-serving-qwen3-{{.nameNormalized}}'
+      # Cascade: deleting the Application deletes what it deployed. Without it,
+      # removing the label would orphan the DGD and its GPU nodes would keep
+      # running - the expensive failure mode.
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: serving
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-serving-qwen3
+          values: |
+            {{- /* The served model: config/model.yaml's models[serving]. */}}
+            {{- $m := index .models .serving }}
+            resources:
+              # ════════════════════════════════════════════════════════════════
+              # The inference graph, as one DynamoGraphDeployment.
+              #
+              #   Frontend (llm-cpu pool)
+              #     OpenAI-compatible HTTP, tokenizer, KV-aware router
+              #       │ prompt
+              #       ▼
+              #   prefill  ── TP=2 across 2 × g6.xlarge (llm-gpu-prefill)
+              #       │ KV cache, NIXL over TCP
+              #       ▼
+              #   decode   ── TP=2 across 2 × g6.xlarge (llm-gpu-decode)
+              #       │ tokens
+              #       ▼
+              #   Frontend → client
+              #
+              # Shape taken from upstream's
+              # examples/backends/sglang/deploy/disagg-multinode.yaml at v1.7.1
+              # (compatibility.md, finding 4), resized to one L4 per node.
+              #
+              # Every pod mounts the model cache (gitops/model-store/) read-only
+              # at /models and loads the model named in config/model.yaml from
+              # there - pinned to its Hugging Face revision by the path itself.
+              # Nothing here downloads anything.
+              # ════════════════════════════════════════════════════════════════
+              - apiVersion: nvidia.com/v1beta1
+                kind: DynamoGraphDeployment
+                metadata:
+                  name: qwen3
+                  namespace: llm-serving
+                spec:
+                  backendFramework: sglang
+
+                  # Applies to every component.
+                  env:
+                    # Weights, tokenizer and chat template all come from the
+                    # model cache. Offline mode turns any attempt to reach
+                    # Hugging Face into an error instead of a silent download,
+                    # which is what proves the model path (compatibility.md, V8).
+                    - name: HF_HUB_OFFLINE
+                      value: "1"
+
+                  components:
+                    # ── Frontend + KV-aware router ──────────────────────────────
+                    - name: Frontend
+                      type: frontend
+                      replicas: 1
+                      podTemplate:
+                        spec:
+                          # The CPU pool: the 4.4 GB frontend image does not fit
+                          # beside everything else on the platform's 20 GiB
+                          # workload nodes.
+                          nodeSelector:
+                            llm-inference/role: cpu
+                          tolerations:
+                            - key: llm-inference/role
+                              operator: Equal
+                              value: cpu
+                              effect: NoSchedule
+                          containers:
+                            - name: main
+                              # The standalone frontend image, not the 16 GB
+                              # sglang-runtime the upstream example reuses. No
+                              # command: the operator supplies the frontend's.
+                              image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1@sha256:2c2aa159fc4ec51eb6cdf9c834bd956aaa15140d053263f5d28dcfd73361fe25
+                              args:
+                                # Route each request to the worker most likely
+                                # to hold its prompt prefix in KV cache, using
+                                # the KV events the workers publish below.
+                                - --router-mode
+                                - kv
+                              resources:
+                                requests:
+                                  cpu: "1"
+                                  memory: 2Gi
+                                limits:
+                                  memory: 4Gi
+                              volumeMounts:
+                                # The tokenizer and chat template are read from
+                                # the same path the workers register, so the
+                                # frontend sees exactly the files they loaded.
+                                - name: models
+                                  mountPath: /models
+                                  readOnly: true
+                          volumes:
+                            - name: models
+                              persistentVolumeClaim:
+                                claimName: llm-models
+                                readOnly: true
+
+                    # ── Prefill: TP=2 across two nodes ──────────────────────────
+                    - name: prefill
+                      type: prefill
+                      replicas: 1
+                      # Two pods, one per node, each holding half the model.
+                      # Grove creates them as a gang and KAI places both or
+                      # neither (finding 4). Immutable after creation.
+                      multinode:
+                        nodeCount: 2
+                      # /dev/shm for NCCL. Counts against the memory limit.
+                      sharedMemorySize: 1Gi
+                      podTemplate:
+                        spec:
+                          nodeSelector:
+                            llm-inference/role: prefill
+                          # Exact value: a prefill pod cannot land on the decode
+                          # pool, and vice versa (finding 11).
+                          tolerations:
+                            - key: nvidia.com/gpu
+                              operator: Equal
+                              value: prefill
+                              effect: NoSchedule
+                          containers:
+                            - name: main
+                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
+                              command: ["python3", "-m", "dynamo.sglang"]
+                              # No --dist-init-addr / --nnodes / --node-rank: the
+                              # operator injects them for multinode SGLang, and
+                              # its docs say not to set them by hand.
+                              args:
+                                - --model-path
+                                - /models/{{ .serving }}/{{ $m.revision }}
+                                - --served-model-name
+                                - "{{ $m.servedName }}"
+                                # Tensor parallelism: 2 GPUs, one per pod.
+                                - --tp-size
+                                - "2"
+                                - --disaggregation-mode
+                                - prefill
+                                # KV cache moves to decode through NIXL. With no
+                                # EFA, its UCX backend runs over TCP (env below).
+                                - --disaggregation-transfer-backend
+                                - nixl
+                                - --disaggregation-bootstrap-port
+                                - "30001"
+                                # KV cache page size in tokens. The router hashes
+                                # prompts in pages of this size, so prefill and
+                                # decode must agree.
+                                - --page-size
+                                - "64"
+                                # Publish which KV pages this worker holds, so the
+                                # frontend's KV router can route on cache hits.
+                                - --kv-events-config
+                                - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
+                                # The model's native window is 40,960 tokens.
+                                - --context-length
+                                - "{{ $m.contextLength }}"
+                                - --mem-fraction-static
+                                - "0.85"
+                                # Qwen3 emits <tool_call> JSON (Hermes format).
+                                # Lets the endpoint return OpenAI tool_calls.
+                                - --dyn-tool-call-parser
+                                - "{{ $m.toolCallParser }}"
+                                # Qwen3-0.6B is a hybrid thinking model. The
+                                # parser moves <think>...</think> into
+                                # reasoning_content, and thinking is off unless
+                                # a request asks for it with
+                                # chat_template_kwargs.enable_thinking. Must
+                                # match on every worker. Omitted entirely for a
+                                # model with no reasoning parser configured.
+                                {{- if $m.reasoningParser }}
+                                - --dyn-reasoning-parser
+                                - "{{ $m.reasoningParser }}"
+                                - --dyn-default-thinking-mode
+                                - "{{ $m.defaultThinkingMode }}"
+                                {{- end }}
+                                - --enable-metrics
+                                - --host
+                                - 0.0.0.0
+                              env:
+                                # Cross-node tensor parallelism: NCCL and Gloo
+                                # over plain sockets on the pod interface. There
+                                # is no InfiniBand/EFA to probe for.
+                                - name: NCCL_SOCKET_IFNAME
+                                  value: eth0
+                                - name: GLOO_SOCKET_IFNAME
+                                  value: eth0
+                                - name: NCCL_IB_DISABLE
+                                  value: "1"
+                                # NIXL's UCX backend: TCP for the network hop,
+                                # cuda_copy to stage KV pages between GPU and host
+                                # memory on each side (compatibility.md, V4).
+                                - name: UCX_TLS
+                                  value: tcp,cuda_copy
+                              # g6.xlarge: 4 vCPU, 16 GiB, roughly 14 GiB
+                              # allocatable after system reservations and the
+                              # node DaemonSets. One pod per node.
+                              resources:
+                                requests:
+                                  cpu: "3"
+                                  memory: 11Gi
+                                limits:
+                                  memory: 13Gi
+                                  nvidia.com/gpu: "1"
+                              volumeMounts:
+                                - name: models
+                                  mountPath: /models
+                                  readOnly: true
+                          # The cache Job writes _COMPLETE last, into a
+                          # directory it renames into place, so this only
+                          # passes once the whole model is there. Reuses the
+                          # worker image: already pulled, nothing extra.
+                          initContainers:
+                            - name: wait-for-model
+                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
+                              command: ["/bin/sh", "-c"]
+                              args:
+                                - |
+                                  m=/models/{{ .serving }}/{{ $m.revision }}
+                                  until [ -f "$m/_COMPLETE" ]; do echo "waiting for $m"; sleep 10; done
+                              volumeMounts:
+                                - name: models
+                                  mountPath: /models
+                                  readOnly: true
+                          volumes:
+                            # 1.5 GB of weights, from EFS rather than a download
+                            # per pod.
+                            - name: models
+                              persistentVolumeClaim:
+                                claimName: llm-models
+                                readOnly: true
+
+                    # ── Decode: TP=2 across two nodes ───────────────────────────
+                    # Same as prefill except the mode, the pool, and the
+                    # toleration value.
+                    - name: decode
+                      type: decode
+                      replicas: 1
+                      multinode:
+                        nodeCount: 2
+                      sharedMemorySize: 1Gi
+                      podTemplate:
+                        spec:
+                          nodeSelector:
+                            llm-inference/role: decode
+                          tolerations:
+                            - key: nvidia.com/gpu
+                              operator: Equal
+                              value: decode
+                              effect: NoSchedule
+                          containers:
+                            - name: main
+                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
+                              command: ["python3", "-m", "dynamo.sglang"]
+                              args:
+                                - --model-path
+                                - /models/{{ .serving }}/{{ $m.revision }}
+                                - --served-model-name
+                                - "{{ $m.servedName }}"
+                                - --tp-size
+                                - "2"
+                                - --disaggregation-mode
+                                - decode
+                                - --disaggregation-transfer-backend
+                                - nixl
+                                - --disaggregation-bootstrap-port
+                                - "30001"
+                                - --page-size
+                                - "64"
+                                - --kv-events-config
+                                - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557"}'
+                                - --context-length
+                                - "{{ $m.contextLength }}"
+                                - --mem-fraction-static
+                                - "0.85"
+                                - --dyn-tool-call-parser
+                                - "{{ $m.toolCallParser }}"
+                                {{- if $m.reasoningParser }}
+                                - --dyn-reasoning-parser
+                                - "{{ $m.reasoningParser }}"
+                                - --dyn-default-thinking-mode
+                                - "{{ $m.defaultThinkingMode }}"
+                                {{- end }}
+                                - --enable-metrics
+                                - --host
+                                - 0.0.0.0
+                              env:
+                                - name: NCCL_SOCKET_IFNAME
+                                  value: eth0
+                                - name: GLOO_SOCKET_IFNAME
+                                  value: eth0
+                                - name: NCCL_IB_DISABLE
+                                  value: "1"
+                                - name: UCX_TLS
+                                  value: tcp,cuda_copy
+                              resources:
+                                requests:
+                                  cpu: "3"
+                                  memory: 11Gi
+                                limits:
+                                  memory: 13Gi
+                                  nvidia.com/gpu: "1"
+                              volumeMounts:
+                                - name: models
+                                  mountPath: /models
+                                  readOnly: true
+                          initContainers:
+                            - name: wait-for-model
+                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
+                              command: ["/bin/sh", "-c"]
+                              args:
+                                - |
+                                  m=/models/{{ .serving }}/{{ $m.revision }}
+                                  until [ -f "$m/_COMPLETE" ]; do echo "waiting for $m"; sleep 10; done
+                              volumeMounts:
+                                - name: models
+                                  mountPath: /models
+                                  readOnly: true
+                          volumes:
+                            - name: models
+                              persistentVolumeClaim:
+                                claimName: llm-models
+                                readOnly: true
+      destination:
+        server: '{{.server}}'
+        namespace: llm-serving
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+          # The CRD comes from the Dynamo operator's init container, not from
+          # this Application, so it may not exist on the first sync.
+          - SkipDryRunOnMissingResource=true
+        # Same reason as dynamo-platform.yaml: waves don't wait for the
+        # operator to be Ready, so retry until the CRD exists.
+        retry:
+          limit: 10
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 10m

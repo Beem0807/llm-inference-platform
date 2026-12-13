@@ -1,0 +1,54 @@
+# Which models are staged, and which one is served - the one place either is
+# defined.
+#
+# Two separate decisions, made in separate pull requests:
+#
+#   models    STAGED. Every entry is copied S3 -> EFS by its own Job and sits
+#             there ready. Adding one serves nothing.
+#   serving   SERVED. The one entry the inference graph loads. Changing it is
+#             what switches traffic, and the workers roll over to it with no
+#             downtime (docs/deployment.md, "Changing the model").
+#
+# Read by:
+#   gitops/model-store/model-store-aws.yaml   bucket
+#   gitops/model-store/model-cache.yaml       one copy Job per entry in models
+#   gitops/serving/qwen3-disagg.yaml          models[serving]: path and flags
+#     (all three through an ApplicationSet git files generator)
+#   scripts/upload-model.sh                   what to download and where to
+#
+# Lives outside gitops/ on purpose: the app-of-apps applies every YAML file
+# under gitops/ as a Kubernetes manifest, and this is not one.
+#
+# Keep the layout exactly as below - two-space keys under models, four-space
+# fields under each - because upload-model.sh reads it with awk, not a YAML
+# parser. scripts/verify.py checks it.
+
+# S3 bucket holding the pinned copies. Must stay under the platform's
+# var.llm_bucket_prefix ("nabeem-llm-"), which scopes the copy Job's role.
+bucket: nabeem-llm-models
+
+# The served model: a key of `models`. It must be staged first - its copy Job
+# Complete - or the new workers wait in their init container (the old ones keep
+# serving meanwhile).
+serving: qwen3-0.6b
+
+models:
+  # The key names the model's directory: s3://<bucket>/<key>/<revision>/ and
+  # /models/<key>/<revision>/ on EFS. Lowercase letters, digits, '.' and '-';
+  # it is also part of the copy Job's name.
+  qwen3-0.6b:
+    # Hugging Face model ID and the exact commit (docs: "what is revision").
+    # The commit is part of every path, so revisions never overwrite each other.
+    id: Qwen/Qwen3-0.6B
+    revision: c1899de289a04d12100db370d81485cdf75e47ca
+    # The name clients send in the "model" field.
+    servedName: Qwen/Qwen3-0.6B
+    # Weights + KV cache must fit a 24 GB L4 per TP rank; the model's own
+    # window is the ceiling (40,960 for Qwen3-0.6B).
+    contextLength: "32768"
+    # Dynamo parsers. hermes: Qwen3's <tool_call> JSON. qwen3: <think> blocks.
+    # Set reasoningParser to "" for a model that does not think, which also
+    # drops defaultThinkingMode.
+    toolCallParser: hermes
+    reasoningParser: qwen3
+    defaultThinkingMode: disabled

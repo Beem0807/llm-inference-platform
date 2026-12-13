@@ -1,0 +1,16 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Model weights never belong in Git - they live in the Crossplane-managed S3
+# bucket and on each GPU node's local NVMe.
+*.safetensors
+*.bin
+*.gguf
+
+# Local helm/kustomize render output
+render/

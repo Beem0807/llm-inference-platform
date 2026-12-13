@@ -1,0 +1,127 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-gpu-operator
+  namespace: argocd
+  annotations:
+    # Wave 1: after the GPU NodePools (0). Its DaemonSets only schedule onto GPU
+    # nodes, so nothing GPU-side runs until a workload pulls a node up.
+    argocd.argoproj.io/sync-wave: "1"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: gpu-operator
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-gpu-operator-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: gpu-operator
+    spec:
+      project: llm
+      source:
+        repoURL: https://helm.ngc.nvidia.com/nvidia
+        chart: gpu-operator
+        targetRevision: v26.7.3
+        helm:
+          releaseName: gpu-operator
+          values: |
+            # ── What the EKS NVIDIA AMI already provides ───────────────────────
+            #
+            # Karpenter launches g6 nodes on the NVIDIA variant of the EKS
+            # AL2023 AMI (gitops/nodepools/), which ships the kernel driver and
+            # the NVIDIA container toolkit, with containerd already configured
+            # to use it. Installing either again would fight the AMI for the
+            # same files, so both are off and the operator manages only what
+            # the AMI does not include: the device plugin, GPU feature
+            # discovery, and DCGM metrics.
+            driver:
+              enabled: false
+            toolkit:
+              enabled: false
+
+            # CDI defaults to on in this chart. CDI specs are normally written
+            # by the operator's own toolkit DaemonSet, which is disabled above.
+            # Keeping CDI on would make device injection depend on whether the
+            # AMI happens to generate specs. Off means the device plugin uses
+            # the classic env-var path through the AMI's nvidia runtime, the
+            # path EKS GPU AMIs are documented and tested with.
+            cdi:
+              enabled: false
+
+            # L4 has no MIG support.
+            migManager:
+              enabled: false
+
+            # ── Control-plane pods on the core nodes ─────────────────────────
+            #
+            # The operator and NFD's master and garbage collector are cluster
+            # controllers, so they run beside the platform's own operators on
+            # the core group. Lists replace chart defaults wholesale, so the
+            # control-plane toleration the chart ships (irrelevant on EKS -
+            # there are no control-plane nodes to land on) is intentionally
+            # dropped.
+            operator:
+              nodeSelector:
+                app: core
+              tolerations:
+                - key: app
+                  operator: Equal
+                  value: core
+                  effect: NoSchedule
+
+            node-feature-discovery:
+              master:
+                nodeSelector:
+                  app: core
+                tolerations:
+                  - key: app
+                    operator: Equal
+                    value: core
+                    effect: NoSchedule
+              gc:
+                nodeSelector:
+                  app: core
+                tolerations:
+                  - key: app
+                    operator: Equal
+                    value: core
+                    effect: NoSchedule
+              # The NFD worker keeps its chart tolerations: control-plane and
+              # nvidia.com/gpu. Every platform node is tainted (app=core or
+              # app=workload), so in practice it runs only on GPU nodes, which
+              # is the only place it has anything to discover.
+
+            # ── Metrics ──────────────────────────────────────────────────────
+            #
+            # The platform's Prometheus runs with
+            # serviceMonitorSelectorNilUsesHelmValues: false, so it picks up
+            # this ServiceMonitor with no extra labels. GPU utilisation,
+            # memory, power, temperature and XID errors arrive as DCGM_FI_*
+            # series. The phase 5 dashboards and alerts are built on these.
+            dcgmExporter:
+              serviceMonitor:
+                enabled: true
+                interval: 15s
+      destination:
+        server: '{{.server}}'
+        namespace: gpu-operator
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+          # The chart's ClusterPolicy is an instance of a CRD the same sync
+          # installs. Without this, the first sync's dry-run fails on the
+          # ClusterPolicy before its CRD exists.
+          - SkipDryRunOnMissingResource=true

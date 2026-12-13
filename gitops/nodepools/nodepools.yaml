@@ -1,0 +1,284 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-nodepools
+  namespace: argocd
+  annotations:
+    # Wave 0: after namespaces (-1), before the GPU Operator (1). Nothing here
+    # launches a node by itself - Karpenter only provisions when a pod requests
+    # nvidia.com/gpu - so applying this early costs nothing.
+    argocd.argoproj.io/sync-wave: "0"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: nodepools
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+        values:
+          # Same two annotations the platform's own karpenter-nodepools.yaml
+          # reads, so the GPU nodes join with the platform's node role and land
+          # in the platform's private subnets - nothing is hardcoded here.
+          clusterName: '{{index .metadata.annotations "cluster-name"}}'
+          instanceProfileName: '{{index .metadata.annotations "karpenter-instance-profile-name"}}'
+  template:
+    metadata:
+      name: 'llm-nodepools-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: nodepools
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-nodepools
+          values: |
+            resources:
+              # ── One EC2NodeClass for every pool in this repo ────────────────
+              #
+              # The GPU pools and the CPU pool differ only in instance type, so
+              # they share a NodeClass. What separates them is the NodePool:
+              # its label, its taint, and its limits.
+              - apiVersion: karpenter.k8s.aws/v1
+                kind: EC2NodeClass
+                metadata:
+                  name: llm-inference
+                spec:
+                  amiFamily: AL2023
+                  amiSelectorTerms:
+                    # `latest`, matching the platform - see the long comment in
+                    # its gitops/auto-scaling/karpenter/karpenter-nodepools.yaml
+                    # on why a pinned release silently breaks on an EKS upgrade.
+                    #
+                    # For a GPU instance type, Karpenter resolves this alias to
+                    # the NVIDIA variant of the EKS AL2023 AMI, which ships the
+                    # driver and the NVIDIA container toolkit preinstalled. That
+                    # is why the GPU Operator runs with driver and toolkit off.
+                    # The driver must be R580+ for the CUDA 13.0 runtime image;
+                    # docs/deployment.md shows how to read it from the node's
+                    # GPU feature discovery labels (compatibility.md V2).
+                    - alias: al2023@latest
+                  instanceProfile: "{{ .values.instanceProfileName }}"
+                  subnetSelectorTerms:
+                    - tags:
+                        karpenter.sh/discovery: "{{ .values.clusterName }}"
+                        subnet-type: private
+                  securityGroupSelectorTerms:
+                    - tags:
+                        karpenter.sh/discovery: "{{ .values.clusterName }}"
+
+                  # g6.xlarge has a 250 GB local NVMe disk. RAID0 puts the
+                  # kubelet and containerd directories on it, so the SGLang
+                  # runtime image (16 GB compressed) and the model weights land
+                  # on local NVMe instead of EBS: faster pulls and no EBS
+                  # throughput cap. On the CPU pool's instances, which have no
+                  # instance store, the policy has no effect.
+                  instanceStorePolicy: RAID0
+
+                  # On GPU nodes the root volume only holds the OS (RAID0 above).
+                  # On CPU nodes it also holds images: 40 GiB fits the 4.4 GB
+                  # dynamo-frontend image, which is why the frontend does not
+                  # run on the platform's 20 GiB workload nodes. Encrypted like
+                  # every other volume in the platform.
+                  blockDeviceMappings:
+                    - deviceName: /dev/xvda
+                      ebs:
+                        volumeSize: 40Gi
+                        volumeType: gp3
+                        encrypted: true
+                        deleteOnTermination: true
+
+                  tags:
+                    karpenter.sh/discovery: "{{ .values.clusterName }}"
+                    app: llm-inference
+                    managed-by: karpenter
+
+              # ── Prefill pool ────────────────────────────────────────────────
+              - apiVersion: karpenter.sh/v1
+                kind: NodePool
+                metadata:
+                  name: llm-gpu-prefill
+                spec:
+                  template:
+                    metadata:
+                      labels:
+                        # What prefill workers select on.
+                        llm-inference/role: prefill
+                    spec:
+                      nodeClassRef:
+                        group: karpenter.k8s.aws
+                        kind: EC2NodeClass
+                        name: llm-inference
+
+                      # One taint does two jobs. The KEY keeps every non-GPU
+                      # pod off these nodes. The VALUE keeps decode workers off
+                      # the prefill pool: a worker tolerates exactly
+                      # nvidia.com/gpu=prefill or =decode. The GPU Operator's
+                      # DaemonSets tolerate the key with `operator: Exists`
+                      # (chart default), so they run on both pools unchanged.
+                      taints:
+                        - key: nvidia.com/gpu
+                          value: prefill
+                          effect: NoSchedule
+
+                      # These nodes live for a demo, not for weeks. A forced
+                      # expiry would restart a TP pair mid-demo.
+                      expireAfter: Never
+
+                      requirements:
+                        - key: node.kubernetes.io/instance-type
+                          operator: In
+                          values: ["g6.xlarge"]
+                        - key: karpenter.sh/capacity-type
+                          operator: In
+                          values: ["on-demand"]
+
+                  disruption:
+                    # Scale to zero: remove a node 10 minutes after its last
+                    # GPU pod is gone. Never consolidate a node that is still
+                    # serving - with TP across two nodes, moving one pod
+                    # restarts the whole TP group.
+                    consolidationPolicy: WhenEmpty
+                    consolidateAfter: 10m
+                    budgets:
+                      # al2023@latest marks every node Drifted whenever AWS
+                      # publishes a new AMI. Don't act on that while serving;
+                      # the node picks up the new AMI the next time it is
+                      # created, which with scale-to-zero is the next demo.
+                      - nodes: "0"
+                        reasons: ["Drifted"]
+                      - nodes: "1"
+
+                  # Ceiling: 4 × g6.xlarge (4 vCPU, 1 GPU each) - twice what
+                  # serving uses. Steady state is one TP=2 pair (2 nodes). The
+                  # headroom is for rollouts: when the worker spec changes (a
+                  # new model, a new flag), the Dynamo operator brings up the
+                  # new pair beside the old one and retires the old pair only
+                  # once the new one serves (compatibility.md, finding 17), so
+                  # a change rolls out with no downtime. Karpenter removes the
+                  # emptied nodes after consolidateAfter.
+                  #
+                  # Both pools at their ceiling are 32 vCPU: exactly the
+                  # G-instance quota requested (finding 9). With a 16-vCPU
+                  # quota, a rollout's second pair fails with VcpuLimitExceeded
+                  # and the old pair keeps serving.
+                  limits:
+                    cpu: "16"
+                    nvidia.com/gpu: "4"
+
+              # ── Decode pool ─────────────────────────────────────────────────
+              # Identical to prefill except for the role label and taint value.
+              - apiVersion: karpenter.sh/v1
+                kind: NodePool
+                metadata:
+                  name: llm-gpu-decode
+                spec:
+                  template:
+                    metadata:
+                      labels:
+                        llm-inference/role: decode
+                    spec:
+                      nodeClassRef:
+                        group: karpenter.k8s.aws
+                        kind: EC2NodeClass
+                        name: llm-inference
+                      taints:
+                        - key: nvidia.com/gpu
+                          value: decode
+                          effect: NoSchedule
+                      expireAfter: Never
+                      requirements:
+                        - key: node.kubernetes.io/instance-type
+                          operator: In
+                          values: ["g6.xlarge"]
+                        - key: karpenter.sh/capacity-type
+                          operator: In
+                          values: ["on-demand"]
+                  disruption:
+                    consolidationPolicy: WhenEmpty
+                    consolidateAfter: 10m
+                    budgets:
+                      - nodes: "0"
+                        reasons: ["Drifted"]
+                      - nodes: "1"
+                  # Same ceiling and reason as llm-gpu-prefill.
+                  limits:
+                    cpu: "16"
+                    nvidia.com/gpu: "4"
+
+              # ── CPU pool ────────────────────────────────────────────────────
+              #
+              # For the inference graph's CPU workloads: the Dynamo frontend and
+              # router now, Mooncake (phase 4) later. The Planner is a
+              # controller, so it goes on the platform's core nodes instead
+              # (compatibility.md, finding 18).
+              #
+              # A pool of its own rather than the platform's shared `workload`
+              # pool, because the frontend image (4.4 GB compressed, ~10 GB
+              # unpacked) needs more disk than those nodes' 20 GiB root
+              # volume, and because this pool comes and goes with the
+              # llm-serving label. Standard-instance quota, not G-instance.
+              - apiVersion: karpenter.sh/v1
+                kind: NodePool
+                metadata:
+                  name: llm-cpu
+                spec:
+                  template:
+                    metadata:
+                      labels:
+                        llm-inference/role: cpu
+                    spec:
+                      nodeClassRef:
+                        group: karpenter.k8s.aws
+                        kind: EC2NodeClass
+                        name: llm-inference
+                      # Same pattern as the GPU pools: only pods that tolerate
+                      # this exact taint land here.
+                      taints:
+                        - key: llm-inference/role
+                          value: cpu
+                          effect: NoSchedule
+                      expireAfter: 720h
+                      requirements:
+                        # Memory-optimised, 2 vCPU / 16 GiB. The frontend needs
+                        # only 1 vCPU / 2 GiB; the RAM is for Mooncake (phase
+                        # 4), whose store holds HiCache's third KV tier in
+                        # memory. Sized for both now, so phase 4 adds pods
+                        # rather than changing the pool. Three families so one
+                        # AZ running short of one type does not block serving.
+                        - key: node.kubernetes.io/instance-type
+                          operator: In
+                          values: ["r6a.large", "r7a.large", "r6i.large"]
+                        - key: karpenter.sh/capacity-type
+                          operator: In
+                          values: ["on-demand"]
+                  disruption:
+                    # Unlike the GPU pools, packing these is safe: the
+                    # frontend is stateless and Mooncake rebuilds from workers.
+                    consolidationPolicy: WhenEmptyOrUnderutilized
+                    consolidateAfter: 10m
+                    budgets:
+                      - nodes: "1"
+                  limits:
+                    cpu: "4"
+                    memory: 32Gi
+      destination:
+        server: '{{.server}}'
+        # NodeClasses and NodePools are cluster-scoped; the namespace only has
+        # to be one the llm AppProject permits.
+        namespace: llm-serving
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

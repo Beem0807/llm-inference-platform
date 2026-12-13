@@ -1,0 +1,125 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-dynamo-platform
+  namespace: argocd
+  annotations:
+    # Wave 2: after Grove and KAI (1). Its pre-install Job checks that a
+    # compatible Grove is running and fails the sync otherwise.
+    argocd.argoproj.io/sync-wave: "2"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: inference-control-plane
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-dynamo-platform-{{.nameNormalized}}'
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: inference-control-plane
+    spec:
+      project: llm
+      source:
+        repoURL: https://helm.ngc.nvidia.com/nvidia/ai-dynamo
+        chart: dynamo-platform
+        targetRevision: 1.7.1
+        helm:
+          releaseName: dynamo-platform
+          values: |
+            global:
+              # Installed by this repo as separate releases (grove.yaml,
+              # kai-scheduler.yaml), so: integrate, don't install. `install`
+              # stays at its default false for both.
+              grove:
+                enabled: true
+              kai-scheduler:
+                enabled: true
+              # etcd and NATS stay at their default `install: false`. Dynamo
+              # 1.7 discovers workers through the Kubernetes API and uses
+              # TCP/ZMQ for its request and event planes (finding 1).
+
+            dynamo-operator:
+              controllerManager:
+                # The chart takes tolerations and affinity here but no
+                # nodeSelector, hence the required node affinity.
+                tolerations:
+                  - key: app
+                    operator: Equal
+                    value: core
+                    effect: NoSchedule
+                affinity:
+                  nodeAffinity:
+                    requiredDuringSchedulingIgnoredDuringExecution:
+                      nodeSelectorTerms:
+                        - matchExpressions:
+                            - key: app
+                              operator: In
+                              values: ["core"]
+
+              # Both preflight Jobs are Helm pre-install hooks. They inherit
+              # controllerManager.tolerations, but take their own affinity.
+              # Every node in this cluster is tainted (app=core or
+              # app=workload), so without these the hooks sit Pending and the
+              # whole sync blocks before the operator is even created.
+              grovePreflight:
+                namespace: dynamo-system
+                affinity:
+                  nodeAffinity:
+                    requiredDuringSchedulingIgnoredDuringExecution:
+                      nodeSelectorTerms:
+                        - matchExpressions:
+                            - key: app
+                              operator: In
+                              values: ["core"]
+              upgradePreflight:
+                job:
+                  affinity:
+                    nodeAffinity:
+                      requiredDuringSchedulingIgnoredDuringExecution:
+                        nodeSelectorTerms:
+                          - matchExpressions:
+                              - key: app
+                                operator: In
+                                values: ["core"]
+      destination:
+        server: '{{.server}}'
+        namespace: dynamo-system
+      # No cert-manager in this cluster, so the operator generates its own
+      # webhook certificate and writes the CA into caBundle at runtime. Same
+      # problem and same fix as grove.yaml.
+      ignoreDifferences:
+        - group: admissionregistration.k8s.io
+          kind: MutatingWebhookConfiguration
+          jqPathExpressions:
+            - '.webhooks[]?.clientConfig.caBundle'
+        - group: admissionregistration.k8s.io
+          kind: ValidatingWebhookConfiguration
+          jqPathExpressions:
+            - '.webhooks[]?.clientConfig.caBundle'
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+          - RespectIgnoreDifferences=true
+          - SkipDryRunOnMissingResource=true
+        # Waves order the ApplicationSets inside the app-of-apps, but ArgoCD
+        # has no health check for an ApplicationSet, so wave 2 does not wait
+        # for Grove to be Ready. If the Grove preflight runs first and fails,
+        # the retry picks it up once Grove is up.
+        retry:
+          limit: 10
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 10m
