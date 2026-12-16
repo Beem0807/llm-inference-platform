@@ -1145,7 +1145,7 @@ spec:
                             "type": "prometheus",
                             "uid": "thanos"
                           },
-                          "description": "device = GPU (L1), host = pinned RAM (L2), storage = Mooncake (L3).",
+                          "description": "Prompt tokens per second whose KV came from a cache tier instead of being computed, from the prefill scheduler. device_hit = GPU (L1), host_hit = pinned RAM (L2), storage_hit = Mooncake (L3).",
                           "gridPos": {
                             "h": 8,
                             "w": 8,
@@ -1158,8 +1158,8 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum by (cache_source) (rate(sglang:cached_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
-                              "legendFormat": "{{ `{{cache_source}}` }}",
+                              "expr": "sum by (mode) (rate(sglang:prefill_effective_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\",mode=~\"device_hit|host_hit|storage_hit\"}[5m]))",
+                              "legendFormat": "{{ `{{mode}}` }}",
                               "refId": "A"
                             }
                           ],
