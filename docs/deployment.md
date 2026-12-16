@@ -53,8 +53,10 @@ Apply the Terraform, then refresh the cluster Secret so it carries the
 cd terraform && terraform apply && ./scripts/upgrade.sh
 ```
 
-On your machine, for the upload in section 4: `aws`, `kubectl`, and the Hugging
-Face CLI (`pip install -U huggingface_hub`, which provides `hf`).
+On your machine, for the scripts in section 4: `aws`, `kubectl`, the Hugging
+Face CLI `hf` (`pip install -U huggingface_hub`), `curl` and `jq`. The scripts
+check for these first and say how to install any that are missing; the full
+list is in [scripts/README.md](../scripts/README.md#prerequisites).
 
 ## 2. Enable
 

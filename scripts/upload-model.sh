@@ -40,6 +40,10 @@ set -euo pipefail
 
 # shellcheck source=lib/model-config.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/model-config.sh"
+# shellcheck source=lib/tools.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/tools.sh"
+
+require_tools aws kubectl hf
 
 BUCKET="$(require bucket "$(top_value bucket)")"
 SERVING_KEY="$(require serving "$(top_value serving)")"
@@ -53,13 +57,6 @@ WAIT_TIMEOUT="${WAIT_TIMEOUT:-15m}"
 NO_SERVE="${NO_SERVE:-0}"
 
 S3_PREFIX="${MODEL_DIR}/${REVISION}"
-
-for bin in aws kubectl hf; do
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    echo "ERROR: '$bin' not found on PATH." >&2
-    exit 1
-  fi
-done
 
 echo "Cluster context: $(kubectl config current-context)"
 echo "AWS identity:    $(aws sts get-caller-identity --query Arn --output text)"

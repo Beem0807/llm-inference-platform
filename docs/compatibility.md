@@ -191,6 +191,18 @@ the generated certificate on every sync. Its values file says to set
 `webhookServerSecret.enabled: false` "when deploying via ... GitOps tools
 (ArgoCD, FluxCD)", which this repo does.
 
+Grove's `PodCliqueSet` CRD also has a **conversion** webhook (the Dynamo
+operator writes `grove.io/v1alpha1`, which Grove converts to `v1beta1`). The
+chart's CRD file points it at `grove-operator` in `default`, with no CA; the
+operator's `crd-installer` init container patches the service namespace and CA
+at startup (`crdInstaller` in the chart's values: "The init container always
+configures the PodCliqueSet conversion webhook"). The Grove Application
+therefore also ignores `/spec/conversion/webhook/clientConfig` on
+`podcliquesets.grove.io`. Without that, selfHeal restores `default`, and the
+Dynamo operator fails every PodCliqueSet with *service "grove-operator" not
+found*: the graph stays `failed` and no worker pods, and so no GPU nodes,
+appear.
+
 ### What the operator sets up
 
 - **Multinode SGLang arguments.** For a component with `multinode.nodeCount`,

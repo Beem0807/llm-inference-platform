@@ -23,10 +23,15 @@ set -uo pipefail
 
 # shellcheck source=lib/model-config.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib/model-config.sh"
+# shellcheck source=lib/tools.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/tools.sh"
 
-for bin in curl jq; do
-  command -v "$bin" >/dev/null 2>&1 || { echo "ERROR: '$bin' not found on PATH." >&2; exit 1; }
-done
+# kubectl only finds the endpoint; with LLM_ENDPOINT set it isn't needed.
+if [[ -n "${LLM_ENDPOINT:-}" ]]; then
+  require_tools curl jq
+else
+  require_tools curl jq kubectl
+fi
 
 SERVING="$(require serving "$(top_value serving)")"
 MODEL="$(require "models.${SERVING}.servedName" "$(model_field "$SERVING" servedName)")"

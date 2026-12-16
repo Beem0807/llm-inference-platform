@@ -79,6 +79,18 @@ spec:
           kind: ValidatingWebhookConfiguration
           jqPathExpressions:
             - '.webhooks[]?.clientConfig.caBundle'
+        # The PodCliqueSet CRD ships with its conversion webhook pointing at
+        # grove-operator in `default` and no CA. Grove's crd-installer init
+        # container patches both at startup to its own namespace and CA.
+        # Without this entry ArgoCD's self-heal puts the chart's values back,
+        # and every PodCliqueSet create fails with
+        #   service "grove-operator" not found
+        # (compatibility.md, "Webhook certificates").
+        - group: apiextensions.k8s.io
+          kind: CustomResourceDefinition
+          name: podcliquesets.grove.io
+          jsonPointers:
+            - /spec/conversion/webhook/clientConfig
       syncPolicy:
         automated:
           prune: true
