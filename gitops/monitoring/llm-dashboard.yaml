@@ -227,7 +227,7 @@ spec:
                             "type": "prometheus",
                             "uid": "thanos"
                           },
-                          "description": "Failed requests, excluding client cancellations.",
+                          "description": "Failed requests, excluding client cancellations. 0 when there are no failures or no traffic.",
                           "gridPos": {
                             "h": 4,
                             "w": 4,
@@ -240,7 +240,7 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\",status=\"error\",error_type!=\"cancelled\"}[5m])) / sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "expr": "(sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\",status=\"error\",error_type!=\"cancelled\"}[5m])) or vector(0)) / (sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])) > 0) or vector(0)",
                               "legendFormat": "",
                               "refId": "A"
                             }
@@ -1331,6 +1331,8 @@ spec:
                           "fieldConfig": {
                             "defaults": {
                               "unit": "percentunit",
+                              "min": 0,
+                              "max": 1,
                               "custom": {
                                 "lineWidth": 1,
                                 "fillOpacity": 10,
@@ -1509,6 +1511,8 @@ spec:
                           "fieldConfig": {
                             "defaults": {
                               "unit": "percentunit",
+                              "min": 0,
+                              "max": 1,
                               "custom": {
                                 "lineWidth": 1,
                                 "fillOpacity": 10,

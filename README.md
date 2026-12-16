@@ -199,3 +199,76 @@ flowchart LR
 | [docs/deployment.md](docs/deployment.md) | Prerequisites, enabling, and checking each part works |
 | [gitops/README.md](gitops/README.md) | Sync order, on/off switches, and a README in each folder for what it deploys |
 | [config/](config/), [scripts/](scripts/) | The model definition, and the upload, smoke-test and verify scripts |
+
+---
+
+## Verified Platform Evidence
+
+Deployed to a real EKS cluster through the platform's ArgoCD and run end to
+end: GPU nodes provisioned by Karpenter, weights streamed from S3, prefill and
+decode each running TP=2 across two nodes, KV cache moved between them over
+NIXL, and requests answered through the ALB.
+
+Screenshots captured from that deployment. What was simplified for a demo, and
+what production would do instead, is in
+[docs/demo-tradeoffs.md](docs/demo-tradeoffs.md).
+
+### GitOps - the serving application Synced / Healthy
+
+![ArgoCD serving application](docs/images/argo-apps.png)
+
+The `DynamoGraphDeployment` and what the operators build from it: Grove's
+PodCliqueSet, a PodClique per role, the scaling groups for the two TP pairs,
+and the KAI PodGang that schedules each pair as a unit.
+
+### Capacity - GPU nodes provisioned by Karpenter
+
+![GPU nodes](docs/images/gpu-nodes.png)
+
+Two prefill nodes, two decode nodes and two CPU nodes for the frontend and
+Mooncake, spread across two zones. The prefill pair runs on g5.2xlarge and the
+decode pair on one g6.xlarge and one g5.xlarge: g6 capacity was short in
+ap-south-1 at the time, and the node pools fall back to g5
+([Node pools](docs/compatibility.md#node-pools)).
+
+### Topology - disaggregated prefill / decode, TP=2 across nodes
+
+![Serving pods](docs/images/serving-pods.png)
+
+Each role is a leader (`ldr`) and a worker (`wkr`) on different nodes, one GPU
+each. The frontend and the Mooncake master and store run on the CPU nodes.
+
+### Model loading - weights from S3, HiCache L2 allocated
+
+![Model load](docs/images/model-load.png)
+
+The prefill leader loads `s3://…/qwen3-0.6b/<revision>` through the Run:ai
+streamer (311 tensors in about a second) and allocates its 6 GB host tier
+(L2), 104,640 tokens per rank.
+
+### Serving - a chat completion through the ALB
+
+![Chat completion](docs/images/completion.png)
+
+The request and the response together: OpenAI-compatible
+`/v1/chat/completions` on the public endpoint, answered by Qwen3-0.6B with
+token usage. The answer is the 0.6B model's own; the shot shows the path, not
+the model's quality ([The model](#the-model)).
+
+### Monitoring - serving under load
+
+![LLM dashboard, serving](docs/images/dashboard.png)
+
+The frontend's view: model ready, request rate, time to first token,
+inter-token latency, tokens per second, and requests queued or waiting for
+their first token.
+
+### Monitoring - HiCache, Mooncake and GPUs
+
+![LLM dashboard, cache and GPUs](docs/images/dashboard-cache.png)
+
+After a run of long prompts that share prefixes: prompt tokens served from
+the GPU cache, the host tier (L2) full, KV pages written to Mooncake (L3), and
+the Mooncake store's allocation and keys. The GPU row shows memory and power
+per node: decode's static pool (weights and KV cache) is 85% of GPU memory
+(`--mem-fraction-static`), prefill's 20%.
