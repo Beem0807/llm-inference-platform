@@ -56,7 +56,8 @@ Dependencies". Digests are of the multi-arch index; the full digests are in
 | `llm-cpu` | r6a/r7a/r6i.large (2 vCPU, 16 GiB) | — | 1–2, cap 2 | Frontend, Mooncake |
 
 - **Prefill is g6.2xlarge for its RAM**, which HiCache's host tier needs
-  ([HiCache](#hicache)). Decode keeps no host cache, so g6.xlarge is enough.
+  ([HiCache](#hicache)). Decode keeps no host pool (`cpu_tensor` retraction
+  backup), so g6.xlarge is enough.
 - **The GPU caps are twice what serving uses**, so a new TP pair can start
   beside the old one during a rollout
   ([What the operator sets up](#what-the-operator-sets-up)).
@@ -394,6 +395,16 @@ buffer_only` is refused on **decode**; the error text says *"Prefill instances
 share the standard scheduler path and are supported."* Decode has its own
 offload option (`--disaggregation-decode-enable-offload-kvcache`), not used
 here.
+
+**Decode retraction backup.** When decode runs out of KV memory it retracts a
+request and keeps its KV for later. If `--disaggregation-decode-retraction-backup`
+is unset, `resolve_decode_retraction_backup` in `mem_cache/kv_cache_builder.py`
+(v0.5.23) picks `host_pool` for a decode server with an MHA KV pool, which
+Qwen3 has. `host_pool` is a HiCache host pool: `auto_size_hicache` runs even
+without `--enable-hierarchical-cache`, and in a 13 GiB container it fails with
+*"No host memory is left for HiCache after the 10 GiB reserve"*. Decode sets
+`cpu_tensor`, which copies a retracted request's KV into a CPU tensor only when
+it is retracted and reserves no pool.
 
 **Host memory.** SGLang v0.5.23 sizes L2 against the container's remaining
 memory (cgroup limit minus usage, `mem_cache/host_memory.py`) minus a fixed

@@ -462,8 +462,9 @@ spec:
 
                     # ── Decode: TP=2 across two nodes ───────────────────────────
                     # Same as prefill except the mode, the pool, the
-                    # toleration value, and no HiCache: decode keeps the
-                    # default 85% device pool and g6.xlarge's memory.
+                    # toleration value, and no HiCache host pool: decode
+                    # keeps the default 85% device pool and g6.xlarge's
+                    # memory, with cpu_tensor retraction backup.
                     - name: decode
                       type: decode
                       replicas: 1
@@ -505,6 +506,14 @@ spec:
                                 - "{{ $m.contextLength }}"
                                 - --mem-fraction-static
                                 - "0.85"
+                                # Left unset, SGLang picks host_pool for an MHA
+                                # model: a HiCache host pool sized against the
+                                # container limit minus a 10 GiB reserve, which
+                                # a g6.xlarge can't hold. cpu_tensor copies a
+                                # retracted request's KV to CPU only when one
+                                # is retracted. See compatibility.md, HiCache.
+                                - --disaggregation-decode-retraction-backup
+                                - cpu_tensor
                                 - --dyn-tool-call-parser
                                 - "{{ $m.toolCallParser }}"
                                 {{- if $m.reasoningParser }}
