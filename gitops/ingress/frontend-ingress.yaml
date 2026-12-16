@@ -39,7 +39,7 @@ spec:
           # empty string, and an empty inbound-cidrs means 0.0.0.0/0. Here a
           # missing annotation renders a placeholder that is not a CIDR, so
           # the load balancer controller refuses the Ingress and creates no
-          # ALB at all (compatibility.md, "Public endpoint"; V12).
+          # ALB at all (compatibility.md, "Public endpoint").
           demoInboundCidrs: '{{ index .metadata.annotations "llm-demo-inbound-cidrs" | default "llm-demo-inbound-cidrs-not-set" }}'
   template:
     metadata:

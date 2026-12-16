@@ -17,5 +17,4 @@ doesn't already provide.
   nodes. The DaemonSets run only on GPU nodes, so nothing GPU-side runs until
   serving launches a GPU node.
 - **Background.** [compatibility.md, GPU Operator](../../docs/compatibility.md#gpu-operator)
-  explains the choices. V2 and V2b in the same doc are the checks still to run
-  on a live cluster.
+  explains the choices.

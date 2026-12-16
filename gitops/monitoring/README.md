@@ -41,5 +41,4 @@ first.
 [compatibility.md, Monitoring](../../docs/compatibility.md#monitoring)
 has the details, and
 [deployment.md, section 7](../../docs/deployment.md#7-dashboards-and-alerts) lists
-what each alert means. V18 is the on-cluster check that every target is
-scraped.
+what each alert means.

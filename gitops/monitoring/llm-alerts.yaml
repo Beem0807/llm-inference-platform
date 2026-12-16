@@ -283,17 +283,18 @@ spec:
                               GPU pod for 30 minutes. Check `kubectl get nodeclaims`
                               and what is still scheduled on those nodes.
 
-                        # DCGM_FI_DEV_XID_ERRORS holds the last XID code seen;
-                        # non-zero means the driver reported a GPU error.
+                        # DCGM_FI_DEV_XID_ERROR (dcgm-exporter 4.x names) holds
+                        # the last XID code seen; non-zero means the driver
+                        # reported a GPU error.
                         - alert: GPUXidError
                           expr: |
-                            max by (Hostname, gpu) (max_over_time(DCGM_FI_DEV_XID_ERRORS[10m])) > 0
+                            max by (hostname, gpu) (max_over_time(DCGM_FI_DEV_XID_ERROR[10m])) > 0
                           for: 0m
                           labels:
                             severity: warning
                             notify: slack
                           annotations:
-                            summary: 'GPU XID error on {{ `{{ $labels.Hostname }}` }}'
+                            summary: 'GPU XID error on {{ `{{ $labels.hostname }}` }}'
                             description: >-
                               XID {{ `{{ printf "%.0f" $value }}` }} on GPU
                               {{ `{{ $labels.gpu }}` }}. See NVIDIA's XID catalog; some

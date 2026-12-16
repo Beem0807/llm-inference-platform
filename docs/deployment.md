@@ -165,8 +165,8 @@ supports, and the `sglang-runtime` image is built for CUDA 13.0.
 |---------|--------------|
 | NodeClaim stuck, events show `VcpuLimitExceeded` | Over the G-instance vCPU quota ([Node pools](compatibility.md#node-pools)) |
 | GPU node Ready but has no `nvidia.com/*` labels | GPU Operator operands are still starting: wait for `nvidia-operator-validator` to complete on that node |
-| `cuda.runtime-version.major` below 13 | The AMI's driver is too old for CUDA 13.0 (V2): pin a newer AMI alias in the EC2NodeClass |
-| Worker pod Pending with `Insufficient nvidia.com/gpu` on a labelled node | Device plugin not advertising the GPU (V2b): set `cdi.enabled: true` in the GPU Operator values |
+| `cuda.runtime-version.major` below 13 | The AMI's driver is too old for CUDA 13.0: pin a newer AMI alias in the EC2NodeClass |
+| Worker pod Pending with `Insufficient nvidia.com/gpu` on a labelled node | Device plugin not advertising the GPU: set `cdi.enabled: true` in the GPU Operator values |
 
 ## 4. Serving
 
@@ -233,10 +233,10 @@ kubectl get podcliquesets,podcliques,podgangs -n llm-serving
 kubectl get nodeclaims -o wide
 kubectl get pods -n llm-serving -o wide
 
-# Every serving pod runs as model-reader (V21)
+# Every serving pod runs as model-reader
 kubectl get pods -n llm-serving -o custom-columns=NAME:.metadata.name,SA:.spec.serviceAccountName
 
-# The streamer at work (V19)
+# The streamer at work
 kubectl logs -n llm-serving <prefill-pod> | grep -iE "Runai Model Streamer|metadata ready|Loading weights took"
 ```
 
@@ -244,10 +244,10 @@ kubectl logs -n llm-serving <prefill-pod> | grep -iE "Runai Model Streamer|metad
 |---------|--------------|
 | Worker stuck in `Init`, log says `waiting for s3://…/_COMPLETE` | The label was set by hand and the upload hasn't run or finished: step 1 |
 | Init container or worker logs `AccessDenied` | The pod isn't running as `model-reader`, or the cluster Secret lacks `llm-model-reader-role-arn` (run the platform's `upgrade.sh`) |
-| Worker fails importing `runai_model_streamer` or with an unsupported `s3://` scheme | The S3 plugin is missing from the image (V19) |
-| Frontend never lists the model; its log mentions a tokenizer file it can't fetch | The metadata copy is missing a file or is from another revision (V20) |
+| Worker fails importing `runai_model_streamer` or with an unsupported `s3://` scheme | The S3 plugin is missing from the image |
+| Frontend never lists the model; its log mentions a tokenizer file it can't fetch | The metadata copy is missing a file or is from another revision |
 
-Then the label check from section 3 (driver, V2), once the GPU nodes are Ready.
+Then the label check from section 3 (driver), once the GPU nodes are Ready.
 
 ### Step 4: is it serving?
 
@@ -288,10 +288,10 @@ LLM_ENDPOINT=http://localhost:8000 ./scripts/smoke-test.sh
 |---------|----------|
 | Prefill/decode split | The request appears in **both** a prefill and a decode worker log |
 | TP=2 across nodes | Each worker gang has two pods on two different nodes; rank 0's log reports TP size 2 |
-| NIXL over TCP | Decode log shows KV transfers completing from the prefill bootstrap address (V4) |
+| NIXL over TCP | Decode log shows KV transfers completing from the prefill bootstrap address |
 | KV-aware routing | Frontend log shows it receiving the workers' KV events |
 | Gang scheduling | `kubectl get podgangs -n llm-serving` lists one gang per worker group |
-| Model from S3 | Worker logs show `Loading safetensors using Runai Model Streamer` for `s3://nabeem-llm-models/qwen3-0.6b/c1899de2…` (V8, V19) |
+| Model from S3 | Worker logs show `Loading safetensors using Runai Model Streamer` for `s3://nabeem-llm-models/qwen3-0.6b/c1899de2…` |
 | HiCache + Mooncake | Section 6 |
 
 ### Rollouts
@@ -299,7 +299,7 @@ LLM_ENDPOINT=http://localhost:8000 ./scripts/smoke-test.sh
 The DGD has no surge setting. The 1.7.1 operator is documented to keep old
 prefill workers until the new ones serve, so each GPU pool is capped at 4
 nodes, twice what serving uses, to leave room for the new pair ([What the operator sets up](compatibility.md#what-the-operator-sets-up)).
-Whether both groups roll this way is V11. A full rollout of both pairs needs
+A full rollout of both pairs needs
 48 vCPU of G-instance quota; at 32, only the decode pair fits beside the old
 one ([Node pools](compatibility.md#node-pools)). If quota or the operator doesn't allow it, take the graph down and let ArgoCD recreate it, with downtime:
 
@@ -425,7 +425,7 @@ Nothing to set up beyond the allowlist.
 The Dynamo frontend has no authentication. `llm-demo-inbound-cidrs` (set in
 section 2) becomes `alb.ingress.kubernetes.io/inbound-cidrs`, the only bound
 on who can run inference. A missing or open allowlist fails **closed**
-([Public endpoint](compatibility.md#public-endpoint), V12):
+([Public endpoint](compatibility.md#public-endpoint)):
 
 | Annotation | What renders | Result |
 |---|---|---|
@@ -512,7 +512,7 @@ prefill rank ── L1 GPU ── L2 host RAM (6 GB) ── L3 Mooncake store (8
 ```bash
 kubectl get pods -n llm-serving -l 'app.kubernetes.io/name in (mooncake-master,mooncake-store)' -o wide
 
-# The store mounted its segment (V14)
+# The store mounted its segment
 kubectl logs -n llm-serving deploy/mooncake-store | grep 'Mounting segment'
 
 # The master's admin port
@@ -529,7 +529,7 @@ POD=$(kubectl get pods -n llm-serving -o name | grep prefill | head -1)
 kubectl logs -n llm-serving "$POD" | grep -E 'HiCache memory headroom|hierarchical KV host pool|Mooncake'
 ```
 
-Expect a `hierarchical KV host pool` line of about 6 GB (V16).
+Expect a `hierarchical KV host pool` line of about 6 GB.
 
 ### Does the router see L3?
 
@@ -549,7 +549,7 @@ curl -s localhost:8000/metrics | grep shared_cache
 
 | Metric | Means |
 |--------|-------|
-| `dynamo_component_router_shared_cache_hit_rate` | Histogram: fraction of request blocks found in Mooncake (V17) |
+| `dynamo_component_router_shared_cache_hit_rate` | Histogram: fraction of request blocks found in Mooncake |
 | `dynamo_component_router_shared_cache_beyond_blocks` | Histogram: Blocks in Mooncake beyond the chosen worker's GPU prefix |
 | `dynamo_router_shared_cache_errors_total` | Subscriber or query failures |
 
@@ -559,7 +559,7 @@ changes the worker spec, so it rolls the prefill pair.
 
 | Symptom | Likely cause |
 |---|---|
-| Store in `CrashLoopBackOff`, log mentions `libcuda` | The stub library didn't work (V14): give the workers a `global_segment_size` and remove the store |
+| Store in `CrashLoopBackOff`, log mentions `libcuda` | The stub library didn't work: give the workers a `global_segment_size` and remove the store |
 | Store log: `Failed to setup client` | The master isn't Ready yet; the store restarts until it is |
 | Prefill exits with *Not enough host memory available* | L2 doesn't fit beside SGLang's 10 GiB reserve ([HiCache](compatibility.md#hicache)): lower `--hicache-size` |
 | The hit rate stays 0 | Event endpoint unreachable, or the frontend subscribed after the blocks were stored: send the prompt again |
@@ -572,7 +572,7 @@ The PodMonitors, rules and dashboard go into the platform's monitoring stack
 Mooncake one and the serving alerts only while `llm-serving=enabled`.
 
 ```bash
-# Every LLM target is up (V18)
+# Every LLM target is up
 kubectl port-forward -n monitoring svc/prometheus-kube-prometheus-prometheus 9090:9090 &
 curl -s 'localhost:9090/api/v1/targets?state=active' \
   | jq -r '.data.activeTargets[] | select(.labels.job | test("dynamo|mooncake")) | "\(.labels.job) \(.labels.pod) \(.health)"'
@@ -599,7 +599,7 @@ The dashboard is **LLM Inference - Dynamo + SGLang** in Grafana:
 | `LLMKVTransferFailures` | Any failed prefill → decode transfer or bootstrap |
 | `LLMPodRestarting` | A container in `llm-serving` restarts more than twice in 30 minutes |
 | `MooncakeMasterDown` | The master isn't scraped for 10 minutes |
-| `MooncakeNoStoreCapacity` | The master has no store segment registered (V14) |
+| `MooncakeNoStoreCapacity` | The master has no store segment registered |
 | `LLMSharedCacheErrors` | The router's Mooncake subscriber or queries fail |
 | `LLMIdleGPUNodes` | GPU nodes exist and no pod requests a GPU, for 30 minutes |
 | `GPUXidError` | DCGM reports an XID error |

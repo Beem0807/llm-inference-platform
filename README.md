@@ -11,10 +11,6 @@ cluster, ingress controller, or observability stack of its own. It adds GPU node
 pools, the inference operators, and the inference graph, and it reconciles only
 when the platform's `optional/llm/` Application is applied.
 
-> **Status: written and validated offline, not yet run on a cluster**. Manifests are checked against their charts,
-> CRDs and Kubernetes schemas; what only a live cluster can confirm is listed
-> in [docs/compatibility.md](docs/compatibility.md#still-to-verify-on-a-live-cluster).
-
 ---
 
 ## Concepts, and where each one lives
@@ -198,7 +194,7 @@ flowchart LR
 
 | | |
 |-|-|
-| [docs/compatibility.md](docs/compatibility.md) | Pinned versions, the upstream facts each layer relies on, and what is still to check on a cluster |
+| [docs/compatibility.md](docs/compatibility.md) | Pinned versions and the upstream facts each layer relies on |
 | [docs/demo-tradeoffs.md](docs/demo-tradeoffs.md) | What was simplified for a demo, and what production would do instead |
 | [docs/deployment.md](docs/deployment.md) | Prerequisites, enabling, and checking each part works |
 | [gitops/README.md](gitops/README.md) | Sync order, on/off switches, and a README in each folder for what it deploys |

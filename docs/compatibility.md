@@ -288,7 +288,7 @@ broadcast to each other over `torch.distributed`. Every rank ends up with the
 full tensors and keeps its TP shard, but S3 is read once per TP group, not once
 per rank. The streamer and its S3 plugin come from the upstream
 `lmsysorg/sglang:v0.5.23-runtime` image the Dynamo image is built on, whose
-Dockerfile installs `runai-model-streamer[s3,gcs,azure]>=0.15.7` (V19).
+Dockerfile installs `runai-model-streamer[s3,gcs,azure]>=0.15.7`.
 
 **Dynamo passes `s3://` through.** Dynamo 1.7.1's SGLang worker skips its own
 download for object-storage paths (`sglang/args.py`, `should_fetch_model`)
@@ -303,7 +303,7 @@ The frontend uses a path when it exists locally, otherwise the same file name
 under its own `--model-path`, otherwise Hugging Face, and checks each file's
 hash against the worker's (`lib/llm/src/model_card.rs`,
 `checked_file_uri` and `resolve_uri`). An init container copies the prefix
-minus the weights into an `emptyDir`, and `--model-path` points at it (V20).
+minus the weights into an `emptyDir`, and `--model-path` points at it.
 `HF_HUB_OFFLINE=1` turns the Hugging Face fallback into an error.
 
 **Identity.** The platform's read-only role (`terraform/llm-workload-irsa.tf`)
@@ -312,7 +312,7 @@ trusts exactly `llm-serving/model-reader`, and every component sets
 ServiceAccount, `<dgd>-k8s-service-discovery`, when the field is empty
 (`internal/dynamo/graph.go`), so this repo also carries the Role that account
 would have had (`internal/discovery/resource.go`): `endpoints`, `pods` and
-`endpointslices` read, and `dynamoworkermetadatas` write (V21).
+`endpointslices` read, and `dynamoworkermetadatas` write.
 
 **Startup order.** Each worker's init container waits for the upload's
 `_COMPLETE` marker, so serving enabled before the upload waits rather than
@@ -365,8 +365,7 @@ layers; the same 40,960-token window; bf16, 16.4 GB of safetensors
 | Prefill KV pool at 0.5 | ~3.6 GiB, roughly 52k tokens |
 
 On one L4 at 0.85 the full 15.3 GiB of weights would leave ~3.8 GiB of KV at
-144 KiB per token, roughly 28k tokens; TP=2 is what gives it a usable cache. The decode node's memory during
-loading is V22.
+144 KiB per token, roughly 28k tokens; TP=2 is what gives it a usable cache.
 
 ---
 
@@ -526,10 +525,13 @@ labelled `notify: slack` to Slack.
 | Frontend `dynamo_frontend_*`, router `dynamo_component_router_*` | The Dynamo chart's PodMonitor, on with `dynamo.metrics.podMonitors.enabled: true` (its default auto-detect sees no CRDs under `helm template`) | `dynamo-system/dynamo-frontend` |
 | SGLang `sglang:*` on prefill and decode | The chart's worker PodMonitor, system port; workers run with `--enable-metrics` | `dynamo-system/dynamo-worker` |
 | Mooncake master `master_*` | This repo's PodMonitor on the admin port | `llm-serving/mooncake-master` |
-| GPUs `DCGM_FI_DEV_*` | The GPU Operator's DCGM exporter ServiceMonitor | — |
+| GPUs `DCGM_FI_DEV_*` | The GPU Operator's DCGM exporter ServiceMonitor | `nvidia-dcgm-exporter` |
 | `kube_*` | The platform's kube-state-metrics | — |
 
-Metric names come from Dynamo 1.7.1's metrics catalog, SGLang 0.5.23's
+Metric names come from Dynamo 1.7.1's metrics catalog, dcgm-exporter 4.9.0's
+`etc/default-counters.csv` (the version GPU Operator v26.7.3 deploys: names carry
+their unit, such as `DCGM_FI_DEV_GPU_UTIL_RATIO` and `DCGM_FI_DEV_FB_USED_BYTES`,
+and the node label is `hostname`), SGLang 0.5.23's
 `observability/metrics_collector.py`, and the strings in the Mooncake 0.3.14
 master binary, which has no published list.
 
@@ -540,28 +542,3 @@ are always on. Grafana and Prometheus placeholders are escaped once
 
 `scripts/verify.py` checks the labels, the routing label on every alert, and
 that the dashboard JSON parses.
-
----
-
-## Still to verify on a live cluster
-
-| # | Question | If it fails |
-|---|----------|-------------|
-| V2 | Does Karpenter's `al2023@latest` alias pick the NVIDIA AMI for g6 (and g5), with a driver new enough for CUDA 13.0? The node's `nvidia.com/cuda.runtime-version.major` label is ≥ 13. | Pin an AMI alias with a newer driver |
-| V2b | With the GPU Operator's toolkit and CDI off, does the device plugin expose the GPU through the AMI's nvidia runtime? | Turn `cdi.enabled` back on |
-| V3 | Does Karpenter provision nodes for pods held by KAI ([KAI and Karpenter](#kai-and-karpenter))? | Pre-provision the GPU nodes, or drop gang scheduling |
-| V4 | Does NIXL move KV cache between nodes with `UCX_TLS=tcp,cuda_copy`? The decode log shows completed transfers. | Unset `UCX_TLS`, or use `--disaggregation-transfer-backend mooncake` |
-| V6 | Do the operator's default startup probes allow for a cold start (16 GB image pull, model streamed from S3)? | Set a `startupProbe` with a larger `failureThreshold` |
-| V7 | Does cross-node TP=2 come up (NCCL over sockets)? | Check with `NCCL_DEBUG=INFO` |
-| V8 | Do the workers and frontend start with `HF_HUB_OFFLINE=1`? | Drop it, and find the lookup in the frontend log |
-| V11 | When the worker spec changes, does the operator start the new TP pair beside the old one for both groups, and does Karpenter add the nodes? | `kubectl delete dynamographdeployment qwen3`: a recreate, with downtime |
-| V12 | Does the AWS Load Balancer Controller reject a non-CIDR `inbound-cidrs`? | Gate the ingress ApplicationSet on a label set together with the annotation |
-| V14 | Does `mooncake_client` start on a CPU node with the stub `libcuda`? The store log shows `Mounting segment`. | Give the workers a `global_segment_size` and remove the store |
-| V15 | Is the runtime image's Mooncake 0.3.14? `pip show mooncake-transfer-engine-cuda13` in a prefill pod. | Pin the master image to that version |
-| V16 | Does each prefill rank allocate its 6 GB L2 pool? The log shows `hierarchical KV host pool`, not *Not enough host memory*. | Lower `--hicache-size` or raise the memory limit |
-| V17 | Does the router see L3? `dynamo_component_router_shared_cache_hit_rate` (a histogram) above 0 after a repeated prompt. | Check `dynamo_router_shared_cache_errors_total` and the frontend log |
-| V18 | Does Prometheus list the frontend, every worker rank and the Mooncake master as targets, and do the dashboard panels have data? Status → Targets shows the three job labels in [Monitoring](#monitoring). | A missing target: check the pod's `nvidia.com/metrics-enabled` label and the port name; an empty panel: compare the metric name with the pod's `/metrics` |
-| V19 | Is the streamer's S3 plugin in the runtime image? `pip show runai-model-streamer runai-model-streamer-s3` in a prefill pod; the log shows `Loading safetensors using Runai Model Streamer`. | Build an image from the runtime image with `pip install runai-model-streamer-s3` |
-| V20 | Does the frontend resolve the tokenizer from `--model-path`? Its log shows the model registered, and `/v1/models` lists it. | Check the init container copied `tokenizer*.json`; a hash mismatch means a different revision |
-| V21 | Do the operator's pods, multinode ones included, run as `model-reader`, and does discovery work under its Role? `kubectl get pod -o jsonpath='{.spec.serviceAccountName}'`; the frontend sees both workers. | Compare the Role with the operator's own `qwen3-k8s-service-discovery-role` |
-| V22 | With `serving: qwen3-8b`, does each decode rank load within its 13 GiB memory limit? `kubectl describe pod` shows no `OOMKilled` and the log reaches `Loading weights took`. | Cap the streamer's CPU buffer with `RUNAI_STREAMER_MEMORY_LIMIT` |

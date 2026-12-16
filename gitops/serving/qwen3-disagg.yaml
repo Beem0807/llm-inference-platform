@@ -174,7 +174,7 @@ spec:
                     # Weights, tokenizer and chat template all come from S3.
                     # Offline mode turns any attempt to reach Hugging Face
                     # into an error instead of a silent download, which is
-                    # what proves the model path (compatibility.md, V8).
+                    # what proves the model path (compatibility.md).
                     - name: HF_HUB_OFFLINE
                       value: "1"
                     # For the streamer's and the AWS CLI's S3 clients.
@@ -415,7 +415,7 @@ spec:
                                   value: "1"
                                 # NIXL's UCX backend: TCP for the network hop,
                                 # cuda_copy to stage KV pages between GPU and host
-                                # memory on each side (compatibility.md, V4).
+                                # memory on each side (compatibility.md).
                                 - name: UCX_TLS
                                   value: tcp,cuda_copy
                                 # The address Mooncake's transfer engine

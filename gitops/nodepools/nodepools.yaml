@@ -70,7 +70,7 @@ spec:
                     # is why the GPU Operator runs with driver and toolkit off.
                     # The driver must be R580+ for the CUDA 13.0 runtime image;
                     # docs/deployment.md shows how to read it from the node's
-                    # GPU feature discovery labels (compatibility.md V2).
+                    # GPU feature discovery labels (compatibility.md).
                     - alias: al2023@latest
                   instanceProfile: "{{ .values.instanceProfileName }}"
                   subnetSelectorTerms:
@@ -183,7 +183,7 @@ spec:
                   # new model, a new flag), the Dynamo operator is documented
                   # to bring up the new pair beside the old one and retire the
                   # old pair once the new one serves (compatibility.md,
-                  # "What the operator sets up"; unverified, V11). Karpenter
+                  # "What the operator sets up"). Karpenter
                   # removes the emptied nodes after consolidateAfter.
                   #
                   # Both pools: 24 vCPU serving (2 × 8 + 2 × 4), 48 at their

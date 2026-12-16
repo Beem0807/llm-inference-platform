@@ -30,4 +30,4 @@ prefill rank ── L1 GPU ── L2 host RAM (6 GB) ── L3 Mooncake store (8
 [compatibility.md, HiCache and Mooncake](../../docs/compatibility.md#mooncake) have
 the reasoning, and
 [deployment.md, section 6](../../docs/deployment.md#6-hicache-and-mooncake) shows
-how to check it on a cluster. V14 to V17 in compatibility.md are still open.
+how to check it on a cluster.
