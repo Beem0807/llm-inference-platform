@@ -221,7 +221,7 @@ CRD and webhook set. They come from the charts at their pinned versions
 | `scheduling.run.ai/Queue` | KAI (`default-queue`, `default-parent-queue`) and Dynamo (`dynamo`, `dynamo-default`) |
 | `kai.scheduler/SchedulingShard` | KAI |
 | `scheduling.k8s.io/PriorityClass` | KAI (`build`, `build-preemptible`, `inference`, `train`) |
-| `Namespace` | KAI creates `kai-resource-reservation` |
+| `Namespace` | This repo's namespaces app, `kai-resource-reservation` included. KAI's chart would create that one itself; `resourceReservation.createNamespace: false` leaves it to the namespaces app, and the chart's ServiceAccount and RoleBinding in it make it a project destination |
 | `karpenter.sh/NodePool`, `karpenter.k8s.aws/EC2NodeClass` | This repo's node pools |
 
 A chart version that adds a cluster-scoped kind fails the sync with

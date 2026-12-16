@@ -13,7 +13,7 @@ column runs, and no GPU node is launched.
 
 | Wave | Folder | What | Runs when |
 |------|--------|------|-----------|
-| -1 | [namespaces/](namespaces/) | `gpu-operator`, `dynamo-system`, `kai-scheduler`, `llm-serving` | always |
+| -1 | [namespaces/](namespaces/) | `gpu-operator`, `dynamo-system`, `kai-scheduler`, `kai-resource-reservation`, `llm-serving` | always |
 | 0 | [nodepools/](nodepools/) | Karpenter pools: prefill GPUs, decode GPUs, CPU | always |
 | 1 | [gpu-operator/](gpu-operator/) | Device plugin, feature discovery, DCGM metrics | always |
 | 1 | [dynamo-platform/](dynamo-platform/) | Grove and KAI Scheduler | always |

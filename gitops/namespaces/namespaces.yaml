@@ -62,10 +62,16 @@ spec:
                 labels:
                   app.kubernetes.io/component: inference-control-plane
 
-              # KAI Scheduler, on the namespace its chart and docs assume. It
-              # creates a second namespace of its own,
-              # kai-resource-reservation, for GPU-sharing reservation pods.
+              # KAI Scheduler, on the namespace its chart and docs assume.
               - name: kai-scheduler
+                labels:
+                  app.kubernetes.io/component: scheduler
+
+              # KAI's second namespace, for its GPU-sharing reservation pods
+              # (unused here: every request is a whole GPU). The chart puts its
+              # reservation ServiceAccount and RoleBinding in it; its own copy
+              # of the Namespace is switched off in kai-scheduler.yaml.
+              - name: kai-resource-reservation
                 labels:
                   app.kubernetes.io/component: scheduler
 

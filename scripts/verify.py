@@ -68,6 +68,7 @@ ALLOWED_DESTINATIONS = {
     "gpu-operator",
     "dynamo-system",
     "kai-scheduler",
+    "kai-resource-reservation",
     "monitoring",
 }
 

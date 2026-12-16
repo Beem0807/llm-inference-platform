@@ -60,6 +60,15 @@ spec:
               # ours are ordinary pod resources, which KAI documents as working
               # with Karpenter unchanged (docs/gpu-sharing/autoscaling).
               clusterAutoscaling: false
+
+              # The reservation namespace comes from gitops/namespaces/ like
+              # every other namespace here. The chart would otherwise render
+              # its own copy every time: its "skip if it exists" check is a
+              # Helm lookup, which returns nothing under ArgoCD, so both
+              # Applications would own the same Namespace. The chart still
+              # creates its ServiceAccount and RoleBinding in it.
+              resourceReservation:
+                createNamespace: false
       destination:
         server: '{{.server}}'
         namespace: kai-scheduler
