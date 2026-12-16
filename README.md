@@ -252,23 +252,24 @@ streamer (311 tensors in about a second) and allocates its 6 GB host tier
 
 The request and the response together: OpenAI-compatible
 `/v1/chat/completions` on the public endpoint, answered by Qwen3-0.6B with
-token usage. The answer is the 0.6B model's own; the shot shows the path, not
-the model's quality ([The model](#the-model)).
+token usage.
 
 ### Monitoring - serving under load
 
 ![LLM dashboard, serving](docs/images/dashboard.png)
 
-The frontend's view: model ready, request rate, time to first token,
-inter-token latency, tokens per second, and requests queued or waiting for
-their first token.
+The frontend's view with eight clients sending requests back to back: 1.41
+requests/s, p95 time to first token 456 ms, p95 inter-token latency 74.5 ms,
+no errors. Inter-token latency is the cost of TP=2 across two nodes over TCP:
+every token needs NCCL all-reduces between the nodes.
 
 ### Monitoring - HiCache, Mooncake and GPUs
 
 ![LLM dashboard, cache and GPUs](docs/images/dashboard-cache.png)
 
-After a run of long prompts that share prefixes: prompt tokens served from
-the GPU cache, the host tier (L2) full, KV pages written to Mooncake (L3), and
-the Mooncake store's allocation and keys. The GPU row shows memory and power
-per node: decode's static pool (weights and KV cache) is 85% of GPU memory
+Repeated rounds of 30 long documents, more than the prefill GPU cache holds:
+prompt tokens served from Mooncake (`storage_hit`) and the GPU (`device_hit`),
+the host tier (L2) near full, KV pages written to Mooncake, and the store's
+allocation and evictions. The GPU row shows utilisation, memory and power per
+node: decode's static pool (weights and KV cache) is 85% of GPU memory
 (`--mem-fraction-static`), prefill's 20%.

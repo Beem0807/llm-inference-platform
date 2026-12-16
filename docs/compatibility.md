@@ -476,9 +476,14 @@ runtime image pins (`>=0.3.14,<0.4`), 110 MB. It installs a stub
 `libcudart.so.13`, which a CPU node lacks.
 
 **Master.** One replica on the CPU pool. KV events on 5557
-(`--enable_kv_events=true`, `--kv_events_block_size=64`), RPC on 50051, and an
+(`--enable_kv_events=true`, `--kv_events_block_size=64`,
+`--kv_events_backend_id`), RPC on 50051, and an
 admin port on 9003 serving `/metrics`, `/health` and `/kv_events/status`. The
 admin port also lists keys, so the Service is ClusterIP only.
+`--kv_events_backend_id` defaults to empty, and with it empty the publisher
+logs *kv_events enabled but backend_id is empty* and stays off
+(`kv_event_publisher.cpp`): the router stays connected but receives nothing,
+and its shared-cache hit rate reads 0.
 
 **Store.** A standalone `mooncake_client` on the CPU pool with an 8 GB segment,
 so L3 isn't tied to the prefill pods. Over TCP the segment is ordinary process

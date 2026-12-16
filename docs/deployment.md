@@ -516,6 +516,11 @@ curl -s localhost:9003/get_all_segments
 curl -s localhost:9003/kv_events/status
 ```
 
+`/kv_events/status` should report `"enabled":true` and a growing
+`published_events` once prefill writes to L3. `"enabled":false` means the
+publisher is off; the master's log says why (`kubectl logs -n llm-serving
+deploy/mooncake-master | grep kv_events`).
+
 ### Did each prefill rank get its host tier?
 
 ```bash

@@ -1087,7 +1087,7 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum(increase(sglang:num_transfer_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "expr": "sum(increase(sglang:num_transfer_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])) or vector(0)",
                               "legendFormat": "transfer failed",
                               "refId": "A"
                             },
@@ -1096,7 +1096,7 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum(increase(sglang:num_bootstrap_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "expr": "sum(increase(sglang:num_bootstrap_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])) or vector(0)",
                               "legendFormat": "bootstrap failed",
                               "refId": "B"
                             }
@@ -1256,7 +1256,7 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum(rate(sglang:backuped_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "expr": "sum(rate(sglang:backuped_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])) or vector(0)",
                               "legendFormat": "written to Mooncake",
                               "refId": "A"
                             },
@@ -1265,7 +1265,7 @@ spec:
                                 "type": "prometheus",
                                 "uid": "thanos"
                               },
-                              "expr": "sum(rate(sglang:prefetched_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "expr": "sum(rate(sglang:prefetched_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])) or vector(0)",
                               "legendFormat": "read from Mooncake",
                               "refId": "B"
                             }

@@ -126,8 +126,8 @@ spec:
                         # Prefill → decode KV hand-off (Mooncake transfer engine) failing.
                         - alert: LLMKVTransferFailures
                           expr: |
-                            sum(increase(sglang:num_transfer_failed_reqs_total{namespace="llm-serving"}[15m]))
-                            + sum(increase(sglang:num_bootstrap_failed_reqs_total{namespace="llm-serving"}[15m])) > 0
+                            (sum(increase(sglang:num_transfer_failed_reqs_total{namespace="llm-serving"}[15m])) or vector(0))
+                            + (sum(increase(sglang:num_bootstrap_failed_reqs_total{namespace="llm-serving"}[15m])) or vector(0)) > 0
                           for: 5m
                           labels:
                             severity: warning

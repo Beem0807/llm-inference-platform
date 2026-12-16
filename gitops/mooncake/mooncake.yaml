@@ -144,6 +144,12 @@ spec:
                             # here.
                             - --enable_kv_events=true
                             - --kv_events_bind_endpoint=tcp://0.0.0.0:5557
+                            # Required: with no backend_id the publisher logs
+                            # "kv_events enabled but backend_id is empty" and
+                            # stays off (kv_event_publisher.cpp, v0.3.14). The
+                            # value names the cache owner in each event; the
+                            # router doesn't match on it.
+                            - --kv_events_backend_id=llm-serving-mooncake
                             # The workers' --page-size. Informational in the
                             # event; the router takes the page size from the
                             # workers' registration and they must agree.
