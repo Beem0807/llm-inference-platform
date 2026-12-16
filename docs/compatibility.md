@@ -217,6 +217,12 @@ appear.
 - **Multinode SGLang arguments.** For a component with `multinode.nodeCount`,
   the operator injects `--dist-init-addr`, `--nnodes` and `--node-rank`; its
   docs say not to set them by hand (`installation/multinode-orchestration.md`).
+- **The frontend's command.** The operator defaults the frontend container to
+  command `["python3"]` and args `["-m", "dynamo.frontend"]`
+  (`internal/dynamo/component_frontend.go`). Args given in the DGD replace the
+  default args whole, so a frontend with its own args must also set
+  `command: ["python3", "-m", "dynamo.frontend"]`, or it runs bare `python3`
+  with them and exits (*unknown option --router-mode*).
 - **Services.** Named `<dgd>-<component, lowercased>`, so the frontend's is
   `qwen3-frontend`, port `http` (8000). Readiness is `GET /health`, liveness
   `GET /live` (`internal/consts/consts.go`, `internal/dynamo/component_frontend.go`).

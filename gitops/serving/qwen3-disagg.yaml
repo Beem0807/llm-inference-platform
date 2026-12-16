@@ -204,9 +204,16 @@ spec:
                           containers:
                             - name: main
                               # The standalone frontend image, not the 16 GB
-                              # sglang-runtime the upstream example reuses. No
-                              # command: the operator supplies the frontend's.
+                              # sglang-runtime the upstream example reuses.
                               image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:1.7.1@sha256:2c2aa159fc4ec51eb6cdf9c834bd956aaa15140d053263f5d28dcfd73361fe25
+                              # Spelled out because of the args below. The
+                              # operator's default is command ["python3"] with
+                              # args ["-m", "dynamo.frontend"]
+                              # (internal/dynamo/component_frontend.go at
+                              # v1.7.1), and any args replace that default
+                              # whole: without this the pod runs
+                              # `python3 --router-mode kv` and exits.
+                              command: ["python3", "-m", "dynamo.frontend"]
                               args:
                                 # Route each request to the worker most likely
                                 # to hold its prompt prefix in KV cache, using
