@@ -961,7 +961,7 @@ spec:
                         },
                         {
                           "type": "timeseries",
-                          "title": "KV transfer latency, prefill \u2192 decode (NIXL)",
+                          "title": "KV transfer latency, prefill \u2192 decode",
                           "id": 19,
                           "datasource": {
                             "type": "prometheus",

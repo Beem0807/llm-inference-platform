@@ -10,7 +10,7 @@ Frontend (llm-cpu)        OpenAI-compatible HTTP, tokenizer, KV-aware router
    │ prompt
    ▼
 prefill (llm-gpu-prefill) TP=2 across 2 × g6.2xlarge, SGLang, HiCache
-   │ KV cache over NIXL (TCP)
+   │ KV cache over Mooncake TE (TCP)
    ▼
 decode (llm-gpu-decode)   TP=2 across 2 × g6.xlarge, SGLang
    │ tokens
@@ -46,7 +46,7 @@ Frontend → client
 |---------|---------|
 | Tensor parallelism across nodes | [Tensor parallelism across nodes](../../docs/compatibility.md#tensor-parallelism-across-nodes) |
 | HiCache in disaggregated mode | [HiCache](../../docs/compatibility.md#hicache) |
-| NIXL over TCP | [KV transfer](../../docs/compatibility.md#kv-transfer) |
+| KV transfer, and why not NIXL | [KV transfer](../../docs/compatibility.md#kv-transfer) |
 | What the operator sets up, and what this file adds | [What the operator sets up](../../docs/compatibility.md#what-the-operator-sets-up) |
 | The model and its flags | [Qwen3-0.6B](../../docs/compatibility.md#qwen3-06b) |
 | Loading from S3 | [Model loading](../../docs/compatibility.md#model-loading) |

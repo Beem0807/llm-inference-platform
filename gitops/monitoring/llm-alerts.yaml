@@ -123,7 +123,7 @@ spec:
                               p95 TTFT has been {{ `{{ printf "%.1f" $value }}` }} s for
                               15 minutes. Check prefill queue depth on the dashboard.
 
-                        # Prefill → decode hand-off over NIXL failing.
+                        # Prefill → decode KV hand-off (Mooncake transfer engine) failing.
                         - alert: LLMKVTransferFailures
                           expr: |
                             sum(increase(sglang:num_transfer_failed_reqs_total{namespace="llm-serving"}[15m]))
@@ -136,8 +136,8 @@ spec:
                             summary: KV cache transfers between prefill and decode are failing
                             description: >-
                               SGLang counted failed KV transfers or bootstraps in the
-                              last 15 minutes. Check the decode worker log for NIXL/UCX
-                              errors.
+                              last 15 minutes. Check the prefill and decode worker logs
+                              for transfer engine errors.
 
                         - alert: LLMPodRestarting
                           expr: |

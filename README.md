@@ -25,7 +25,7 @@ when the platform's `optional/llm/` Application is applied.
 | **Tensor parallelism** | TP=2 on each side, one model shard per node, across two nodes | [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |
 | **Model loading** | `config/model.yaml` names the served model. A script on a laptop uploads a pinned revision to S3, and the workers stream the weights from there straight into GPU memory with the Run:ai Model Streamer; the two ranks of a TP pair split the reading and share the tensors. No shared volume and no copy step. | [config/model.yaml](config/model.yaml), [gitops/model-store/](gitops/model-store/model-store-aws.yaml), [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml), [scripts/upload-model.sh](scripts/upload-model.sh) |
 | **Grove + KAI Scheduler** | Gang-schedules both pods of a TP pair together, or neither | [grove.yaml](gitops/dynamo-platform/grove.yaml), [kai-scheduler.yaml](gitops/dynamo-platform/kai-scheduler.yaml) |
-| **NIXL** | Moves the KV cache from prefill to decode workers (over TCP here) | [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |
+| **KV transfer** | Mooncake's transfer engine moves the KV cache from prefill to decode workers, over TCP | [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |
 | **HiCache** | Three KV cache tiers on the prefill workers: GPU memory → 6 GB of pinned host RAM per rank → Mooncake | [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |
 | **Mooncake** | A master and a standalone 8 GB store hold HiCache's third tier, shared by the prefill ranks. The router subscribes to the master's KV events. | [gitops/mooncake/](gitops/mooncake/mooncake.yaml) |
 | **Ingress** | Public ALB at `llm.platform.<domain>`, TLS, exact paths `/v1/chat/completions` and `/v1/models` only, IP-allowlisted from the cluster Secret. Plus a smoke test. | [gitops/ingress/](gitops/ingress/frontend-ingress.yaml), [scripts/smoke-test.sh](scripts/smoke-test.sh) |
@@ -148,7 +148,7 @@ flowchart TB
   s3 -->|tokenizer, config| fe
 
   fe -->|prompt| p
-  p -->|KV cache, NIXL over TCP| d
+  p -->|KV cache, Mooncake TE over TCP| d
   d -->|tokens| fe
   p <-->|HiCache L3| mc
   mc -.->|KV events| fe
@@ -182,7 +182,7 @@ flowchart LR
 
   alb --> fe
   fe -->|prompt| prefill
-  prefill -->|KV cache via NIXL| decode
+  prefill -->|KV cache via Mooncake TE| decode
   decode -->|tokens| fe
   prefill <-->|HiCache L3 pages| mc
   mc -.->|KV events| fe
@@ -206,8 +206,8 @@ flowchart LR
 
 Deployed to a real EKS cluster through the platform's ArgoCD and run end to
 end: GPU nodes provisioned by Karpenter, weights streamed from S3, prefill and
-decode each running TP=2 across two nodes, KV cache moved between them over
-NIXL, and requests answered through the ALB.
+decode each running TP=2 across two nodes, KV cache moved between them by
+Mooncake's transfer engine, and requests answered through the ALB.
 
 Screenshots captured from that deployment. What was simplified for a demo, and
 what production would do instead, is in

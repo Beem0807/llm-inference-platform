@@ -28,9 +28,9 @@ All On-Demand. Each node carries the label `llm-inference/role`, set to
   40 GiB root volume for the 4.4 GB frontend image.
 - **AMI.** The EC2NodeClass uses `al2023@latest`. On g6 and g5 instances that is the
   NVIDIA AMI, which provides the driver and the container toolkit.
-- **Limits.** Each GPU pool allows twice what serving uses, so a rollout can
-  start new workers beside the old ones. The account's GPU vCPU quota also
-  has to allow that
+- **Limits.** Each GPU pool allows twice what serving uses, so Karpenter can
+  launch replacement nodes before draining the old ones. The account's GPU
+  vCPU quota also has to allow that
   ([compatibility.md, Node pools](../../docs/compatibility.md#node-pools)).
 
 Creating these pools launches nothing. Karpenter only provisions a node when

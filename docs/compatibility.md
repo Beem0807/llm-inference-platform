@@ -58,8 +58,9 @@ Dependencies". Digests are of the multi-arch index; the full digests are in
 - **Prefill is g6.2xlarge for its RAM**, which HiCache's host tier needs
   ([HiCache](#hicache)). Decode keeps no host pool (`cpu_tensor` retraction
   backup), so g6.xlarge is enough.
-- **The GPU caps are twice what serving uses**, so a new TP pair can start
-  beside the old one during a rollout
+- **The GPU caps are twice what serving uses**, room for Karpenter to launch
+  replacement nodes before it drains the old ones (drift, expiry). A spec
+  change doesn't use it: the operator replaces both pairs
   ([What the operator sets up](#what-the-operator-sets-up)).
 - **Local NVMe** is set up as RAID0 (`instanceStorePolicy`) and holds the
   kubelet and containerd directories, so the 15.9 GB runtime image unpacks
@@ -231,11 +232,10 @@ appear.
   (`ingress_types.go`: "intentionally not part of the v1beta1 API"), so this
   repo writes a plain `networking.k8s.io/v1` Ingress.
 - **No surge setting.** The v1beta1 DGD has `restart.strategy`
-  (Sequential/Parallel) but no `maxSurge`/`maxUnavailable`. The 1.7.1 release
-  notes say the operator keeps old prefill workers until the new generation is
-  serving, which is what the GPU pools' caps leave room for. A new pair that
-  doesn't fit the quota can't launch, and the old one stays
-  ([Node pools](#node-pools)).
+  (Sequential/Parallel) but no `maxSurge`/`maxUnavailable`. When the worker
+  spec changes, the operator replaces both TP pairs: the old prefill and
+  decode pods terminate and Grove holds the new ones (`SchedulingGated`) until
+  they can be placed, so serving is down until the new pairs are ready.
 
 ### Cluster-scoped kinds
 
@@ -374,9 +374,22 @@ On one L4 at 0.85 the full 15.3 GiB of weights would leave ~3.8 GiB of KV at
 ### KV transfer
 
 `--disaggregation-transfer-backend` accepts `mooncake`, `nixl`, `ascend` and
-`fake` in SGLang 0.5.23. The workers use `nixl`, as the upstream examples do,
-so Mooncake is only HiCache storage. g6 instances have no EFA, so NIXL's UCX
-backend runs over TCP (`UCX_TLS=tcp,cuda_copy`).
+`fake` in SGLang 0.5.23. The workers use `mooncake`, over TCP: g5 and g6
+instances have no EFA, and SGLang's Mooncake transfer engine defaults to RDMA
+unless `MOONCAKE_PROTOCOL=tcp` (`distributed/device_communicators/mooncake_transfer_engine.py`).
+
+**Why not NIXL.** With `nixl` and its UCX backend over TCP
+(`UCX_TLS=tcp,cuda_copy`), decode took in one transferred request at a time:
+six concurrent requests of 100 output tokens got their first tokens 3.5 s
+apart, one request's decode time, while `#transfer-req` in the decode log
+drained by one per finished request. Decode's limit was not the cause
+(`max_running_requests=4096`). With `mooncake` over TCP the same six requests
+get their first tokens within about 1 s of each other, and single-request
+decode speed is unchanged (about 28 tokens/s). TCP is common to both, so the
+hold-up is in NIXL's UCX path, not the network; which part of it was not
+isolated. One difference in SGLang: the decode-side NIXL agent gets no backend
+worker threads (`num_threads = 0` for decode, 8 for prefill, in
+`disaggregation/nixl/conn.py`).
 
 ### HiCache
 

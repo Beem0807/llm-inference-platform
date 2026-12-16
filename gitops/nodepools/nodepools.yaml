@@ -179,16 +179,15 @@ spec:
 
                   # Ceiling: 4 × g6.2xlarge (8 vCPU, 1 GPU each) - twice what
                   # serving uses. Steady state is one TP=2 pair (2 nodes). The
-                  # headroom is for rollouts: when the worker spec changes (a
-                  # new model, a new flag), the Dynamo operator is documented
-                  # to bring up the new pair beside the old one and retire the
-                  # old pair once the new one serves (compatibility.md,
-                  # "What the operator sets up"). Karpenter
-                  # removes the emptied nodes after consolidateAfter.
+                  # headroom lets Karpenter launch replacement nodes before it
+                  # drains the old ones (drift, expiry), and removes the
+                  # emptied nodes after consolidateAfter. A worker spec change
+                  # doesn't use it: the operator replaces both pairs
+                  # (compatibility.md, "What the operator sets up").
                   #
                   # Both pools: 24 vCPU serving (2 × 8 + 2 × 4), 48 at their
-                  # caps (compatibility.md, "Node pools"). Without the quota for a new pair, its
-                  # NodeClaims fail with VcpuLimitExceeded.
+                  # caps (compatibility.md, "Node pools"). Without the quota for a replacement,
+                  # its NodeClaims fail with VcpuLimitExceeded.
                   limits:
                     cpu: "32"
                     nvidia.com/gpu: "4"

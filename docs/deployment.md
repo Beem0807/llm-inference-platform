@@ -13,7 +13,7 @@ and adds nothing until the platform's `optional/llm/` Application is applied.
 g6.xlarge (decode) and g6.2xlarge (prefill), or their g5 fallbacks (g5.xlarge,
 g5.2xlarge), must be offered in the cluster's region, and the account needs
 vCPU quota for them; both families count against the same quota. Serving runs 24 vCPU
-(2 × 8 + 2 × 4). A rollout can reach 48 ("Rollouts" below).
+(2 × 8 + 2 × 4). The pools' caps allow 48, for Karpenter's node replacements.
 
 ```bash
 REGION=ap-south-1
@@ -29,7 +29,7 @@ aws service-quotas get-service-quota --region "$REGION" \
   --service-code ec2 --quota-code L-DB2E81BA \
   --query 'Quota.Value'
 
-# Request more if it is lower: 24 to serve, 48 for rollouts.
+# Request more if it is lower: 24 to serve, 48 to cover the pools' caps.
 aws service-quotas request-service-quota-increase --region "$REGION" \
   --service-code ec2 --quota-code L-DB2E81BA --desired-value 48
 ```
@@ -288,7 +288,7 @@ LLM_ENDPOINT=http://localhost:8000 ./scripts/smoke-test.sh
 |---------|----------|
 | Prefill/decode split | The request appears in **both** a prefill and a decode worker log |
 | TP=2 across nodes | Each worker gang has two pods on two different nodes; rank 0's log reports TP size 2 |
-| NIXL over TCP | Decode log shows KV transfers completing from the prefill bootstrap address |
+| KV transfer (Mooncake TE over TCP) | Decode log's `#transfer-req` drains as requests start; concurrent requests get their first tokens together |
 | KV-aware routing | Frontend log shows it receiving the workers' KV events |
 | Gang scheduling | `kubectl get podgangs -n llm-serving` lists one gang per worker group |
 | Model from S3 | Worker logs show `Loading safetensors using Runai Model Streamer` for `s3://nabeem-llm-models/qwen3-0.6b/c1899de2…` |
@@ -296,17 +296,11 @@ LLM_ENDPOINT=http://localhost:8000 ./scripts/smoke-test.sh
 
 ### Rollouts
 
-The DGD has no surge setting. The 1.7.1 operator is documented to keep old
-prefill workers until the new ones serve, so each GPU pool is capped at 4
-nodes, twice what serving uses, to leave room for the new pair ([What the operator sets up](compatibility.md#what-the-operator-sets-up)).
-A full rollout of both pairs needs
-48 vCPU of G-instance quota; at 32, only the decode pair fits beside the old
-one ([Node pools](compatibility.md#node-pools)). If quota or the operator doesn't allow it, take the graph down and let ArgoCD recreate it, with downtime:
-
-```bash
-kubectl delete dynamographdeployment qwen3 -n llm-serving
-# ArgoCD (selfHeal) recreates it from Git with the new spec
-```
+The DGD has no surge setting. A change to the worker spec replaces both TP
+pairs: the old pods terminate, the new ones wait `SchedulingGated` until Grove
+can place each pair, then load the model. Serving is down until the new pairs
+are ready, a few minutes when the image is already on the nodes
+([What the operator sets up](compatibility.md#what-the-operator-sets-up)).
 
 ```bash
 # Watch a rollout
@@ -587,7 +581,7 @@ The dashboard is **LLM Inference - Dynamo + SGLang** in Grafana:
 |-----|-------|
 | Overview | Model ready, requests/s, error rate, p95 TTFT and ITL, active requests |
 | Latency and throughput | TTFT, ITL and request duration (p50/p95), tokens/s, requests by status, queued |
-| Prefill and decode | Running and queued requests and KV usage per side, NIXL transfer latency and speed, transfer failures |
+| Prefill and decode | Running and queued requests and KV usage per side, KV transfer latency and speed, transfer failures |
 | HiCache and Mooncake | Cached tokens by tier, L2 usage, L3 writes and prefetches, router shared-cache hit rate, Mooncake capacity and keys |
 | GPUs | Utilisation, memory and power per node |
 
