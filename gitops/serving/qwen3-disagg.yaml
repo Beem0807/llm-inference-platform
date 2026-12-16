@@ -141,7 +141,7 @@ spec:
               #       ▼
               #   prefill  ── TP=2 across 2 × g6.2xlarge (llm-gpu-prefill)
               #       │ HiCache: GPU → host RAM → Mooncake (gitops/mooncake/)
-              #       │ KV cache, NIXL over TCP
+              #       │ KV cache, Mooncake TE over TCP
               #       ▼
               #   decode   ── TP=2 across 2 × g6.xlarge (llm-gpu-decode)
               #       │ tokens
@@ -323,10 +323,14 @@ spec:
                                 - "2"
                                 - --disaggregation-mode
                                 - prefill
-                                # KV cache moves to decode through NIXL. With no
-                                # EFA, its UCX backend runs over TCP (env below).
+                                # KV cache moves to decode through Mooncake's
+                                # transfer engine, over TCP (MOONCAKE_PROTOCOL
+                                # below; the default is RDMA, and there is no
+                                # EFA). Its own threads move the pages, so a
+                                # transfer doesn't wait for decode's scheduler
+                                # loop.
                                 - --disaggregation-transfer-backend
-                                - nixl
+                                - mooncake
                                 - --disaggregation-bootstrap-port
                                 - "30001"
                                 # KV cache page size in tokens. The router hashes
@@ -413,11 +417,9 @@ spec:
                                   value: eth0
                                 - name: NCCL_IB_DISABLE
                                   value: "1"
-                                # NIXL's UCX backend: TCP for the network hop,
-                                # cuda_copy to stage KV pages between GPU and host
-                                # memory on each side (compatibility.md).
-                                - name: UCX_TLS
-                                  value: tcp,cuda_copy
+                                # Prefill -> decode KV transfer over TCP.
+                                - name: MOONCAKE_PROTOCOL
+                                  value: tcp
                                 # The address Mooncake's transfer engine
                                 # advertises for this rank. SGLang's default
                                 # is "localhost", which the store would dial
@@ -495,7 +497,7 @@ spec:
                                 - --disaggregation-mode
                                 - decode
                                 - --disaggregation-transfer-backend
-                                - nixl
+                                - mooncake
                                 - --disaggregation-bootstrap-port
                                 - "30001"
                                 - --page-size
@@ -532,8 +534,8 @@ spec:
                                   value: eth0
                                 - name: NCCL_IB_DISABLE
                                   value: "1"
-                                - name: UCX_TLS
-                                  value: tcp,cuda_copy
+                                - name: MOONCAKE_PROTOCOL
+                                  value: tcp
                               # g6.xlarge: 4 vCPU, 16 GiB, roughly 14 GiB
                               # allocatable after system reservations and the
                               # node DaemonSets. One pod per node.
