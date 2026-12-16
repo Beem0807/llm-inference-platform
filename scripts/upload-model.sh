@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Puts the model named in config/model.yaml into S3, and on first use hands the
-# EFS file system ID to ArgoCD. Run it for the first model and again for every
-# model change.
+# Puts a model from config/model.yaml into S3, where the serving pods read it,
+# and turns serving on when it is the served model.
 #
-#   1. Wait for the Crossplane-managed bucket, EFS file system and mount
-#      targets (gitops/model-store/model-store-aws.yaml) to be Ready.
+#   1. Wait for the Crossplane-managed bucket
+#      (gitops/model-store/model-store-aws.yaml) to be Ready.
 #   2. Download the model from Hugging Face at a pinned revision and upload it
 #      to s3://<bucket>/<model-dir>/<revision>/, writing _COMPLETE last.
 #      Skipped if that marker already exists.
-#   3. Annotate the ArgoCD cluster Secret with the file system ID and label it
-#      llm-model=available. That generates the model-cache Application: the
-#      PersistentVolume, its claim, and the Job that copies S3 -> EFS.
+#   3. If the model is the one `serving` names, label the ArgoCD cluster Secret
+#      llm-serving=enabled: Mooncake, the serving graph and the public ALB are
+#      created, and 4 GPU nodes launch. Any other model is only uploaded, ready
+#      for `serving` to point at it.
+#
+# The workers stream the weights from that prefix (Run:ai Model Streamer) and
+# wait for _COMPLETE before they start.
 #
 # Runs on your machine with your own AWS credentials, so nothing in the cluster
 # ever holds write access to the model bucket. Needs: aws, kubectl, and the
@@ -20,64 +23,34 @@
 # Re-runnable: every step checks before acting.
 #
 # Usage:
-#   ./scripts/upload-model.sh            # the model config/model.yaml serves
+#   ./scripts/upload-model.sh            # the served model; turns serving on
 #   ./scripts/upload-model.sh <key>      # any entry under `models:`, e.g. to
-#                                        # stage a new one before serving it
+#                                        # upload one before serving it
+#   NO_SERVE=1 ./scripts/upload-model.sh # upload only, leave serving as it is
 #
-# What to upload comes from config/model.yaml - the same file the copy Jobs and
-# the serving graph are rendered from - and deliberately cannot be overridden
-# here: an upload to any other path is one the cluster would never read.
+# What to upload comes from config/model.yaml - the same file the serving graph
+# is rendered from - and deliberately cannot be overridden here: an upload to
+# any other path is one the cluster would never read.
 #
 # Environment (optional):
 #   HF_TOKEN       avoids anonymous Hugging Face rate limits
-#   WAIT_TIMEOUT   how long to wait for the Crossplane resources (15m)
+#   WAIT_TIMEOUT   how long to wait for the bucket (15m)
+#   NO_SERVE       1 to skip step 3
 set -euo pipefail
 
-CONFIG="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/config/model.yaml"
-
-# config/model.yaml is kept in a fixed layout so this needs no YAML parser:
-#   <key>: <value>            top level (bucket, serving)
-#   models:
-#     <name>:                 two spaces
-#       <field>: <value>      four spaces
-# Quotes and trailing comments are stripped.
-clean() { sed -e 's/[[:space:]]#.*$//' -e 's/^"\(.*\)"$/\1/' -e 's/[[:space:]]*$//'; }
-
-top_value() {
-  sed -n "s/^$1:[[:space:]]*//p" "$CONFIG" | clean | head -1
-}
-
-# model_field <name> <field>
-model_field() {
-  # Exact string comparison for the entry name: model keys contain '.', which
-  # a regex would treat as a wildcard.
-  awk -v name="$1" -v field="$2" '
-    { line = $0; sub(/[[:space:]]+#.*$/, "", line); sub(/[[:space:]]+$/, "", line) }
-    line == "models:"                       { in_models = 1; next }
-    in_models && line ~ /^[^ ]/             { in_models = 0 }
-    in_models && line == "  " name ":"      { in_entry = 1; next }
-    in_entry && line ~ /^  [^ ]/            { in_entry = 0 }
-    in_entry && index(line, "    " field ":") == 1 {
-      sub("^    " field ":[[:space:]]*", "", line); print line; exit
-    }' "$CONFIG" | clean
-}
-
-require() {
-  if [[ -z "$2" ]]; then
-    echo "ERROR: $1 not set in $CONFIG" >&2
-    exit 1
-  fi
-  printf '%s' "$2"
-}
+# shellcheck source=lib/model-config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/model-config.sh"
 
 BUCKET="$(require bucket "$(top_value bucket)")"
-MODEL_KEY="${1:-$(require serving "$(top_value serving)")}"
+SERVING_KEY="$(require serving "$(top_value serving)")"
+MODEL_KEY="${1:-$SERVING_KEY}"
 MODEL_ID="$(require "models.${MODEL_KEY}.id" "$(model_field "$MODEL_KEY" id)")"
 REVISION="$(require "models.${MODEL_KEY}.revision" "$(model_field "$MODEL_KEY" revision)")"
 MODEL_DIR="$MODEL_KEY"
 NAMESPACE="llm-serving"
 ARGOCD_NS="argocd"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-15m}"
+NO_SERVE="${NO_SERVE:-0}"
 
 S3_PREFIX="${MODEL_DIR}/${REVISION}"
 
@@ -105,23 +78,10 @@ fi
 REGION="$(kubectl get "$SECRET" -n "$ARGOCD_NS" -o jsonpath='{.metadata.labels.region}')"
 export AWS_REGION="$REGION"
 
-# ── 1. Wait for the AWS resources ────────────────────────────────────────────
-echo "Waiting for the Crossplane resources in ${NAMESPACE} (timeout ${WAIT_TIMEOUT})..."
+# ── 1. Wait for the bucket ───────────────────────────────────────────────────
+echo "Waiting for the bucket in ${NAMESPACE} (timeout ${WAIT_TIMEOUT})..."
 kubectl wait -n "$NAMESPACE" --for=condition=Ready --timeout="$WAIT_TIMEOUT" \
   "bucket.s3.aws.m.upbound.io/${BUCKET}"
-kubectl wait -n "$NAMESPACE" --for=condition=Ready --timeout="$WAIT_TIMEOUT" \
-  filesystem.efs.aws.m.upbound.io/llm-models
-# All mount targets, however many private subnets there are.
-kubectl wait -n "$NAMESPACE" --for=condition=Ready --timeout="$WAIT_TIMEOUT" \
-  mounttarget.efs.aws.m.upbound.io --all
-
-FS_ID="$(kubectl get -n "$NAMESPACE" filesystem.efs.aws.m.upbound.io/llm-models \
-  -o jsonpath='{.status.atProvider.id}')"
-if [[ "$FS_ID" != fs-* ]]; then
-  echo "ERROR: could not read the file system ID (got '${FS_ID}')." >&2
-  exit 1
-fi
-echo "EFS file system: ${FS_ID}"
 echo
 
 # ── 2. Hugging Face -> S3 ────────────────────────────────────────────────────
@@ -145,27 +105,35 @@ else
 fi
 echo
 
-# ── 3. Hand over to ArgoCD ───────────────────────────────────────────────────
-# Annotation before label: the label generates an Application whose template
-# reads the annotation.
-kubectl annotate "$SECRET" -n "$ARGOCD_NS" --overwrite \
-  llm-efs-file-system-id="$FS_ID"
-kubectl label "$SECRET" -n "$ARGOCD_NS" --overwrite \
-  llm-model=available
+# ── 3. Turn serving on ───────────────────────────────────────────────────────
+echo "Model in S3: s3://${BUCKET}/${S3_PREFIX}/"
+if [[ "$MODEL_KEY" != "$SERVING_KEY" ]]; then
+  cat <<EOF
 
-cat <<EOF
-
-Done. ArgoCD now creates the model-cache Application, which copies the model
-from S3 to EFS. Watch it:
-
-  kubectl get job -n ${NAMESPACE} -l llm-inference/model=${MODEL_KEY} -w
-  kubectl logs -n ${NAMESPACE} -l llm-inference/model=${MODEL_KEY} -f
-
-Then:
-
-  First model:   when its copy Job is Complete, start serving:
-                   kubectl label ${SECRET} -n ${ARGOCD_NS} llm-serving=enabled --overwrite
-  Staged model:  when its copy Job is Complete, set serving: ${MODEL_KEY} in
-                 config/model.yaml and merge. The workers roll over to it
-                 with no downtime.
+${MODEL_KEY} is not the served model (serving: ${SERVING_KEY}), so serving is
+left as it is. To switch, set serving: ${MODEL_KEY} in config/model.yaml and
+merge; the workers roll over to it.
 EOF
+elif [[ "$NO_SERVE" == "1" ]]; then
+  cat <<EOF
+
+NO_SERVE=1: serving left as it is. To turn it on:
+  kubectl label ${SECRET} -n ${ARGOCD_NS} llm-serving=enabled --overwrite
+EOF
+else
+  # The ALB fails closed without it, so serving still comes up, unreachable.
+  CIDRS="$(kubectl get "$SECRET" -n "$ARGOCD_NS" -o jsonpath='{.metadata.annotations.llm-demo-inbound-cidrs}')"
+  if [[ -z "$CIDRS" ]]; then
+    echo "WARNING: llm-demo-inbound-cidrs is not set; the public endpoint will not come up until it is." >&2
+  fi
+  kubectl label "$SECRET" -n "$ARGOCD_NS" llm-serving=enabled --overwrite
+  cat <<EOF
+
+Serving is on: Mooncake, the serving graph and the public ALB are created and
+4 GPU nodes launch. Watch it with:
+  kubectl get nodeclaims -w
+  kubectl get pods -n ${NAMESPACE} -o wide -w
+Turn it off (the model stays in S3):
+  kubectl label ${SECRET} -n ${ARGOCD_NS} llm-serving-
+EOF
+fi

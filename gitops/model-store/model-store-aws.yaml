@@ -4,8 +4,8 @@ metadata:
   name: llm-model-store-aws
   namespace: argocd
   annotations:
-    # Wave 3: after the namespaces. Crossplane itself and provider-aws-s3 /
-    # provider-aws-efs are platform-owned and already running.
+    # Wave 3: after the namespaces. Crossplane itself and provider-aws-s3 are
+    # platform-owned and already running.
     argocd.argoproj.io/sync-wave: "3"
   labels:
     app.kubernetes.io/part-of: llm-inference-platform
@@ -26,12 +26,7 @@ spec:
               values:
                 region: '{{index .metadata.labels "region"}}'
                 clusterName: '{{index .metadata.annotations "cluster-name"}}'
-                # Written by the platform's bootstrap.sh / upgrade.sh from Terraform
-                # outputs. Mount targets need a subnet per AZ and the platform's NFS
-                # security group; neither is something this repository creates.
-                privateSubnetIds: '{{index .metadata.annotations "private-subnet-ids"}}'
-                efsSecurityGroupId: '{{index .metadata.annotations "efs-mount-target-security-group-id"}}'
-          # config/model.yaml: what is staged and served, defined once. Its
+          # config/model.yaml: which models exist and which is served. Its
           # top-level keys (bucket, serving, models) arrive as template
           # parameters beside the cluster generator's (name, server,
           # metadata, values) - no name in common.
@@ -43,6 +38,11 @@ spec:
   template:
     metadata:
       name: 'llm-model-store-aws-{{.nameNormalized}}'
+      # Not gated, but removing the llm app must still delete the bucket
+      # (forceDestroy): without this the Crossplane resources are orphaned and
+      # keep billing.
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
       labels:
         app.kubernetes.io/part-of: llm-inference-platform
         app.kubernetes.io/managed-by: argocd
@@ -59,29 +59,26 @@ spec:
             # ══════════════════════════════════════════════════════════════════
             # Where the model lives, in AWS.
             #
-            #   laptop ── scripts/upload-model.sh ──▶ S3 bucket   (this file)
+            #   laptop ── scripts/upload-model.sh ──▶ S3 bucket (this file)
             #                                           │
-            #                       model-cache Job ────┘ (model-cache.yaml)
-            #                                           ▼
-            #                                       EFS file system (this file)
-            #                                           │ read-only mount
-            #                                           ▼
-            #                         frontend, prefill and decode pods
+            #              Run:ai Model Streamer ◀──────┤ weights, straight to GPU
+            #              (prefill and decode)         │
+            #                                           │
+            #              frontend init container ◀────┘ tokenizer and config
             #
-            # S3 is the durable, pinned copy: one upload, from outside the
-            # cluster, with the operator's own credentials. EFS is what pods
-            # mount: one shared ReadWriteMany volume instead of every worker
-            # downloading the weights, and nothing in the serving path talks to
-            # Hugging Face or holds AWS credentials.
+            # The only copy of the model the cluster reads: pinned by revision,
+            # uploaded once from outside the cluster with the operator's own
+            # credentials. The serving pods read it with the platform's
+            # read-only role; nothing in the cluster can write to it.
             #
-            # Not gated: the bucket and file system cost almost nothing empty,
-            # and upload-model.sh needs the bucket to exist before it runs.
+            # Not gated: an empty bucket costs nothing, and upload-model.sh
+            # needs it to exist before it runs.
             # ══════════════════════════════════════════════════════════════════
             resources:
 
               # ── S3: the pinned copy ──────────────────────────────────────────
               # Named in config/model.yaml. It must stay under the platform's
-              # var.llm_bucket_prefix ("nabeem-llm-"): the model-cache Job's
+              # var.llm_bucket_prefix ("nabeem-llm-"): the serving pods'
               # read-only role is scoped to that prefix.
               #
               # No versioning: objects are keyed by Hugging Face revision
@@ -154,57 +151,6 @@ spec:
                       - {}
                       abortIncompleteMultipartUpload:
                       - daysAfterInitiation: 1
-
-              # ── EFS: the volume pods mount ───────────────────────────────────
-              # Elastic throughput: billed per GB read/written rather than
-              # provisioned, and bursts to what a model load needs. That suits a
-              # volume that is read hard for a minute at startup and then idle.
-              #
-              # The ID AWS assigns (fs-...) is what the PersistentVolume needs,
-              # and it does not exist until this is created - so the PV cannot
-              # be in Git. scripts/upload-model.sh reads it from this resource's
-              # status and writes it to the cluster Secret; model-cache.yaml
-              # templates the PV from there (docs/compatibility.md, finding 19).
-              - apiVersion: efs.aws.m.upbound.io/v1beta1
-                kind: FileSystem
-                metadata:
-                  name: llm-models
-                  namespace: llm-serving
-                spec:
-                  forProvider:
-                    region: {{ .values.region }}
-                    # Idempotency token: a retried create returns the same file
-                    # system instead of making a second one.
-                    creationToken: llm-models-{{ .values.clusterName }}
-                    encrypted: true
-                    performanceMode: generalPurpose
-                    throughputMode: elastic
-                    tags:
-                      Name: llm-models-{{ .values.clusterName }}
-                      Workload: llm
-                      Component: model-store
-                      ManagedBy: crossplane
-                      Cluster: {{ .values.clusterName }}
-
-              # One mount target per private subnet - one per AZ - so a pod in
-              # either AZ mounts through a target in its own AZ (cross-AZ NFS
-              # works but pays inter-AZ transfer). The security group is the
-              # platform's: NFS from the node security group only.
-            {{- range $i, $subnet := splitList "," .values.privateSubnetIds }}
-              - apiVersion: efs.aws.m.upbound.io/v1beta1
-                kind: MountTarget
-                metadata:
-                  name: llm-models-{{ $i }}
-                  namespace: llm-serving
-                spec:
-                  forProvider:
-                    region: {{ $.values.region }}
-                    fileSystemIdRef:
-                      name: llm-models
-                    subnetId: {{ $subnet }}
-                    securityGroups:
-                      - {{ $.values.efsSecurityGroupId }}
-            {{- end }}
       destination:
         server: '{{.server}}'
         namespace: llm-serving
@@ -214,9 +160,8 @@ spec:
           selfHeal: true
         syncOptions:
           - ServerSideApply=true
-        # A MountTarget reports an error until its FileSystem is available;
-        # Crossplane retries on its own, but the first sync can also race the
-        # platform's provider-aws-efs install on a fresh cluster.
+        # The first sync can race the platform's provider-aws-s3 install on a
+        # fresh cluster.
         retry:
           limit: 10
           backoff:

@@ -1,0 +1,1637 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-dashboard
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    # Not gated on llm-serving: the dashboard costs nothing and shows "No
+    # data" while serving is off.
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-dashboard-{{.nameNormalized}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-dashboard
+          values: |
+            resources:
+              # Picked up by the platform's Grafana sidecar, which loads
+              # ConfigMaps labelled grafana_dashboard=1 in `monitoring`.
+              #
+              # Rows: overview, frontend latency and throughput, prefill and
+              # decode workers, HiCache and Mooncake, GPUs. Metric names are
+              # from Dynamo 1.7.1's metrics catalog, SGLang 0.5.23's
+              # metrics_collector.py, the Mooncake 0.3.14 master binary, and
+              # DCGM's default counters (compatibility.md, "Monitoring").
+              #
+              # The JSON below is one string. A `#` line inside it is part of
+              # the value and breaks the JSON; Grafana then skips the
+              # dashboard silently. scripts/verify.py parses it on every run.
+              # Grafana legend placeholders are wrapped as {{ `{{x}}` }} so the
+              # ApplicationSet's Go templating passes them through.
+              - apiVersion: v1
+                kind: ConfigMap
+                metadata:
+                  name: llm-inference-dashboard
+                  namespace: monitoring
+                  labels:
+                    grafana_dashboard: "1"
+                    app.kubernetes.io/part-of: llm-inference-platform
+                data:
+                  llm-inference.json: |
+                    {
+                      "uid": "llm-inference",
+                      "title": "LLM Inference - Dynamo + SGLang",
+                      "tags": [
+                        "llm",
+                        "dynamo",
+                        "sglang"
+                      ],
+                      "timezone": "browser",
+                      "schemaVersion": 39,
+                      "refresh": "30s",
+                      "time": {
+                        "from": "now-1h",
+                        "to": "now"
+                      },
+                      "editable": true,
+                      "panels": [
+                        {
+                          "type": "row",
+                          "title": "Overview",
+                          "id": 1,
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 0
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Model ready",
+                          "id": 2,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "1 when the frontend can route a request to a complete prefill + decode topology.",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 0,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max(dynamo_frontend_model_ready{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"})",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "red",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "green",
+                                    "value": 1
+                                  }
+                                ]
+                              },
+                              "mappings": [
+                                {
+                                  "type": "value",
+                                  "options": {
+                                    "0": {
+                                      "text": "No"
+                                    },
+                                    "1": {
+                                      "text": "Yes"
+                                    }
+                                  }
+                                }
+                              ]
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Requests / s",
+                          "id": 3,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 4,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "reqps",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  }
+                                ]
+                              },
+                              "mappings": [],
+                              "decimals": 2
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Error rate",
+                          "id": 4,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "Failed requests, excluding client cancellations.",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 8,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\",status=\"error\",error_type!=\"cancelled\"}[5m])) / sum(rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "percentunit",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  },
+                                  {
+                                    "color": "yellow",
+                                    "value": 0.01
+                                  },
+                                  {
+                                    "color": "red",
+                                    "value": 0.05
+                                  }
+                                ]
+                              },
+                              "mappings": []
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "TTFT p95",
+                          "id": 5,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 12,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(dynamo_frontend_time_to_first_token_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  }
+                                ]
+                              },
+                              "mappings": []
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Inter-token p95",
+                          "id": 6,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 16,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(dynamo_frontend_inter_token_latency_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  }
+                                ]
+                              },
+                              "mappings": []
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "stat",
+                          "title": "Active requests",
+                          "id": 7,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 4,
+                            "w": 4,
+                            "x": 20,
+                            "y": 1
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(dynamo_frontend_active_requests{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"})",
+                              "legendFormat": "",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "reduceOptions": {
+                              "calcs": [
+                                "lastNotNull"
+                              ],
+                              "fields": "",
+                              "values": false
+                            },
+                            "colorMode": "value",
+                            "graphMode": "none",
+                            "textMode": "auto"
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "thresholds": {
+                                "mode": "absolute",
+                                "steps": [
+                                  {
+                                    "color": "green",
+                                    "value": null
+                                  }
+                                ]
+                              },
+                              "mappings": []
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "row",
+                          "title": "Latency and throughput (frontend)",
+                          "id": 8,
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 5
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Time to first token",
+                          "id": 9,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 6
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.5, sum by (le) (rate(dynamo_frontend_time_to_first_token_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p50",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(dynamo_frontend_time_to_first_token_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p95",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Inter-token latency",
+                          "id": 10,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 6
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.5, sum by (le) (rate(dynamo_frontend_inter_token_latency_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p50",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(dynamo_frontend_inter_token_latency_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p95",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Tokens / s",
+                          "id": 11,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 6
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(dynamo_frontend_input_tokens_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "input",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(dynamo_frontend_output_tokens_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "output",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Requests by status",
+                          "id": 12,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 14
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (status) (rate(dynamo_frontend_requests_total{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "{{ `{{status}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "reqps",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Queued and awaiting first token",
+                          "id": 13,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 14
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(dynamo_frontend_queued_requests{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"})",
+                              "legendFormat": "queued",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(dynamo_frontend_awaiting_first_token_requests{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"})",
+                              "legendFormat": "awaiting first token",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Request duration",
+                          "id": 14,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 14
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.5, sum by (le) (rate(dynamo_frontend_request_duration_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p50",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(dynamo_frontend_request_duration_seconds_bucket{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])))",
+                              "legendFormat": "p95",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "s",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "row",
+                          "title": "Prefill and decode workers (SGLang)",
+                          "id": 15,
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 22
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Running requests",
+                          "id": 16,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 23
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (dynamo_component_type) (sglang:num_running_reqs{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"})",
+                              "legendFormat": "{{ `{{dynamo_component_type}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Queued requests",
+                          "id": 17,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 23
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (dynamo_component_type) (sglang:num_queue_reqs{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"})",
+                              "legendFormat": "{{ `{{dynamo_component_type}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "GPU KV cache usage",
+                          "id": 18,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "Share of each worker's GPU KV pool in use. Prefill's pool is deliberately small (prefillMemFraction in config/model.yaml).",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 23
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max by (dynamo_component_type) (sglang:token_usage{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"})",
+                              "legendFormat": "{{ `{{dynamo_component_type}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "percentunit",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "KV transfer latency, prefill \u2192 decode (NIXL)",
+                          "id": 19,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 31
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.5, sum by (le) (rate(sglang:kv_transfer_latency_ms_bucket{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])))",
+                              "legendFormat": "p50",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.95, sum by (le) (rate(sglang:kv_transfer_latency_ms_bucket{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])))",
+                              "legendFormat": "p95",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "ms",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "KV transfer speed",
+                          "id": 20,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 31
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "histogram_quantile(0.5, sum by (le) (rate(sglang:kv_transfer_speed_gb_s_bucket{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m])))",
+                              "legendFormat": "p50",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "GBs",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Transfer and bootstrap failures",
+                          "id": 21,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 31
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(increase(sglang:num_transfer_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "legendFormat": "transfer failed",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(increase(sglang:num_bootstrap_failed_reqs_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "legendFormat": "bootstrap failed",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "row",
+                          "title": "HiCache and Mooncake",
+                          "id": 22,
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 39
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Prompt tokens served from cache, by tier",
+                          "id": 23,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "device = GPU (L1), host = pinned RAM (L2), storage = Mooncake (L3).",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 40
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (cache_source) (rate(sglang:cached_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "legendFormat": "{{ `{{cache_source}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "normal"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Host tier (L2) usage",
+                          "id": 24,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 40
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(sglang:hicache_host_used_tokens{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}) / sum(sglang:hicache_host_total_tokens{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"})",
+                              "legendFormat": "used",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "percentunit",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "L3 traffic",
+                          "id": 25,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 40
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(sglang:backuped_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "legendFormat": "written to Mooncake",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(sglang:prefetched_tokens_total{job=\"dynamo-system/dynamo-worker\",namespace=\"llm-serving\"}[5m]))",
+                              "legendFormat": "read from Mooncake",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Router: request blocks found in Mooncake",
+                          "id": 26,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "The KV router's view of L3, from the Mooncake master's KV events.",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 48
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum(rate(dynamo_component_router_shared_cache_hit_rate_sum{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m])) / sum(rate(dynamo_component_router_shared_cache_hit_rate_count{namespace=\"llm-serving\",job=\"dynamo-system/dynamo-frontend\"}[5m]))",
+                              "legendFormat": "mean hit rate",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "percentunit",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Mooncake store",
+                          "id": 27,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 48
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max(master_allocated_bytes{namespace=\"llm-serving\",job=\"llm-serving/mooncake-master\"})",
+                              "legendFormat": "allocated",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max(master_total_capacity_bytes{namespace=\"llm-serving\",job=\"llm-serving/mooncake-master\"})",
+                              "legendFormat": "capacity",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "bytes",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Mooncake objects",
+                          "id": 28,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 48
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max(master_key_count{namespace=\"llm-serving\",job=\"llm-serving/mooncake-master\"})",
+                              "legendFormat": "keys",
+                              "refId": "A"
+                            },
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "max(master_evicted_key_count{namespace=\"llm-serving\",job=\"llm-serving/mooncake-master\"})",
+                              "legendFormat": "evicted (cumulative)",
+                              "refId": "B"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "none",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "row",
+                          "title": "GPUs (DCGM)",
+                          "id": 29,
+                          "collapsed": false,
+                          "gridPos": {
+                            "h": 1,
+                            "w": 24,
+                            "x": 0,
+                            "y": 56
+                          },
+                          "panels": []
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "GPU utilisation",
+                          "id": 30,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 0,
+                            "y": 57
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "avg by (Hostname) (DCGM_FI_DEV_GPU_UTIL)",
+                              "legendFormat": "{{ `{{Hostname}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "percent",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "GPU memory used",
+                          "id": 31,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 8,
+                            "y": 57
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (Hostname) (DCGM_FI_DEV_FB_USED) * 1024 * 1024",
+                              "legendFormat": "{{ `{{Hostname}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "bytes",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        },
+                        {
+                          "type": "timeseries",
+                          "title": "Power",
+                          "id": 32,
+                          "datasource": {
+                            "type": "prometheus",
+                            "uid": "thanos"
+                          },
+                          "description": "",
+                          "gridPos": {
+                            "h": 8,
+                            "w": 8,
+                            "x": 16,
+                            "y": 57
+                          },
+                          "targets": [
+                            {
+                              "datasource": {
+                                "type": "prometheus",
+                                "uid": "thanos"
+                              },
+                              "expr": "sum by (Hostname) (DCGM_FI_DEV_POWER_USAGE)",
+                              "legendFormat": "{{ `{{Hostname}}` }}",
+                              "refId": "A"
+                            }
+                          ],
+                          "options": {
+                            "legend": {
+                              "displayMode": "list",
+                              "placement": "bottom"
+                            },
+                            "tooltip": {
+                              "mode": "multi"
+                            }
+                          },
+                          "fieldConfig": {
+                            "defaults": {
+                              "unit": "watt",
+                              "custom": {
+                                "lineWidth": 1,
+                                "fillOpacity": 10,
+                                "stacking": {
+                                  "mode": "none"
+                                }
+                              }
+                            },
+                            "overrides": []
+                          }
+                        }
+                      ],
+                      "templating": {
+                        "list": []
+                      },
+                      "annotations": {
+                        "list": []
+                      }
+                    }
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

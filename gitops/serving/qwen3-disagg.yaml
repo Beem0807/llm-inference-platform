@@ -33,15 +33,19 @@ spec:
               #   kubectl label secret -n argocd -l argocd.argoproj.io/secret-type=cluster llm-serving=enabled
               #   kubectl label secret -n argocd -l argocd.argoproj.io/secret-type=cluster llm-serving-
               #
-              # Also requires llm-model=available (set by scripts/upload-model.sh):
-              # without the model cache there is no volume to mount, and the pods
-              # would sit in ContainerCreating on four GPU nodes.
+              # scripts/upload-model.sh sets it once the served model is in
+              # S3. Set by hand before that, the workers wait in their init
+              # container for the _COMPLETE marker with the GPU nodes up.
               selector:
                 matchLabels:
                   argocd.argoproj.io/secret-type: cluster
                   llm-serving: enabled
-                  llm-model: available
-          # config/model.yaml: what is staged and served, defined once. Its
+              values:
+                region: '{{index .metadata.labels "region"}}'
+                # Platform-owned (terraform/llm-workload-irsa.tf), written by its
+                # bootstrap.sh / upgrade.sh.
+                readerRoleArn: '{{index .metadata.annotations "llm-model-reader-role-arn"}}'
+          # config/model.yaml: which models exist and which is served. Its
           # top-level keys (bucket, serving, models) arrive as template
           # parameters beside the cluster generator's (name, server,
           # metadata, values) - no name in common.
@@ -73,7 +77,61 @@ spec:
           values: |
             {{- /* The served model: config/model.yaml's models[serving]. */}}
             {{- $m := index .models .serving }}
+            {{- $uri := printf "s3://%s/%s/%s" .bucket .serving $m.revision }}
             resources:
+              # ── The serving pods' identity ─────────────────────────────────
+              # Every component runs as model-reader: the platform's read-only
+              # S3 role trusts exactly this ServiceAccount
+              # (terraform/llm-workload-irsa.tf in eks-gitops-platform).
+              #
+              # Setting serviceAccountName replaces the one the operator would
+              # assign (<dgd>-k8s-service-discovery, with its own Role), so this
+              # Role grants the same rules: the operator's
+              # internal/discovery/resource.go at v1.7.1. Kubernetes discovery
+              # needs them on every component.
+              - apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: model-reader
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "-1"
+                    eks.amazonaws.com/role-arn: {{ .values.readerRoleArn }}
+
+              - apiVersion: rbac.authorization.k8s.io/v1
+                kind: Role
+                metadata:
+                  name: model-reader-discovery
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "-1"
+                rules:
+                  - apiGroups: [""]
+                    resources: ["endpoints", "pods"]
+                    verbs: ["get", "list", "watch"]
+                  - apiGroups: ["discovery.k8s.io"]
+                    resources: ["endpointslices"]
+                    verbs: ["get", "list", "watch"]
+                  - apiGroups: ["nvidia.com"]
+                    resources: ["dynamoworkermetadatas"]
+                    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+
+              - apiVersion: rbac.authorization.k8s.io/v1
+                kind: RoleBinding
+                metadata:
+                  name: model-reader-discovery
+                  namespace: llm-serving
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "-1"
+                subjects:
+                  - kind: ServiceAccount
+                    name: model-reader
+                    namespace: llm-serving
+                roleRef:
+                  apiGroup: rbac.authorization.k8s.io
+                  kind: Role
+                  name: model-reader-discovery
+
               # ════════════════════════════════════════════════════════════════
               # The inference graph, as one DynamoGraphDeployment.
               #
@@ -81,7 +139,8 @@ spec:
               #     OpenAI-compatible HTTP, tokenizer, KV-aware router
               #       │ prompt
               #       ▼
-              #   prefill  ── TP=2 across 2 × g6.xlarge (llm-gpu-prefill)
+              #   prefill  ── TP=2 across 2 × g6.2xlarge (llm-gpu-prefill)
+              #       │ HiCache: GPU → host RAM → Mooncake (gitops/mooncake/)
               #       │ KV cache, NIXL over TCP
               #       ▼
               #   decode   ── TP=2 across 2 × g6.xlarge (llm-gpu-decode)
@@ -91,12 +150,16 @@ spec:
               #
               # Shape taken from upstream's
               # examples/backends/sglang/deploy/disagg-multinode.yaml at v1.7.1
-              # (compatibility.md, finding 4), resized to one L4 per node.
+              # (compatibility.md, "Tensor parallelism across nodes"), resized to one L4 per node.
               #
-              # Every pod mounts the model cache (gitops/model-store/) read-only
-              # at /models and loads the model named in config/model.yaml from
-              # there - pinned to its Hugging Face revision by the path itself.
-              # Nothing here downloads anything.
+              # The workers load the model named in config/model.yaml straight
+              # from S3 (gitops/model-store/), pinned to its Hugging Face
+              # revision by the path itself. An s3:// model path makes SGLang
+              # use the Run:ai Model Streamer: it pulls the small config and
+              # tokenizer files to local disk, then streams the safetensors
+              # into GPU memory. The two ranks split the reading and share
+              # what they read with each other (compatibility.md, "Model
+              # loading").
               # ════════════════════════════════════════════════════════════════
               - apiVersion: nvidia.com/v1beta1
                 kind: DynamoGraphDeployment
@@ -108,12 +171,17 @@ spec:
 
                   # Applies to every component.
                   env:
-                    # Weights, tokenizer and chat template all come from the
-                    # model cache. Offline mode turns any attempt to reach
-                    # Hugging Face into an error instead of a silent download,
-                    # which is what proves the model path (compatibility.md, V8).
+                    # Weights, tokenizer and chat template all come from S3.
+                    # Offline mode turns any attempt to reach Hugging Face
+                    # into an error instead of a silent download, which is
+                    # what proves the model path (compatibility.md, V8).
                     - name: HF_HUB_OFFLINE
                       value: "1"
+                    # For the streamer's and the AWS CLI's S3 clients.
+                    - name: AWS_REGION
+                      value: {{ .values.region }}
+                    - name: AWS_DEFAULT_REGION
+                      value: {{ .values.region }}
 
                   components:
                     # ── Frontend + KV-aware router ──────────────────────────────
@@ -122,6 +190,7 @@ spec:
                       replicas: 1
                       podTemplate:
                         spec:
+                          serviceAccountName: model-reader
                           # The CPU pool: the 4.4 GB frontend image does not fit
                           # beside everything else on the platform's 20 GiB
                           # workload nodes.
@@ -144,6 +213,27 @@ spec:
                                 # the KV events the workers publish below.
                                 - --router-mode
                                 - kv
+                                # Tier-aware routing (compatibility.md, "Mooncake"): also track
+                                # Mooncake's object events, so blocks a worker
+                                # can fetch from L3 count toward its score,
+                                # not only blocks already on its GPU. With
+                                # this on, the default policy counts an L3
+                                # hit as half a device hit. The old
+                                # --shared-cache-multiplier flag is deprecated
+                                # in 1.7.1, so it is not set.
+                                - --shared-cache-type
+                                - hicache
+                                # Where the frontend looks for the tokenizer and
+                                # chat template when the path a worker
+                                # registered isn't on this pod: the files the
+                                # init container below copied, byte-identical
+                                # to the workers' (Dynamo checks their hashes).
+                                - --model-path
+                                - /model
+                              env:
+                                # The master's KV event stream (ZMQ PUB).
+                                - name: DYN_MOONCAKE_KV_EVENTS_ENDPOINT
+                                  value: tcp://mooncake-master.llm-serving.svc.cluster.local:5557
                               resources:
                                 requests:
                                   cpu: "1"
@@ -151,17 +241,40 @@ spec:
                                 limits:
                                   memory: 4Gi
                               volumeMounts:
-                                # The tokenizer and chat template are read from
-                                # the same path the workers register, so the
-                                # frontend sees exactly the files they loaded.
-                                - name: models
-                                  mountPath: /models
+                                - name: model
+                                  mountPath: /model
                                   readOnly: true
+                          # The model's metadata files, a few MB: everything in
+                          # the S3 prefix except the weights. Waits for the
+                          # upload's _COMPLETE marker first.
+                          initContainers:
+                            - name: fetch-model-config
+                              image: amazon/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
+                              command: ["/bin/bash", "-c"]
+                              args:
+                                - |
+                                  set -euo pipefail
+                                  until aws s3api head-object --bucket "{{ .bucket }}" \
+                                      --key "{{ .serving }}/{{ $m.revision }}/_COMPLETE" >/dev/null 2>&1; do
+                                    echo "waiting for {{ $uri }}/_COMPLETE - run scripts/upload-model.sh"
+                                    sleep 15
+                                  done
+                                  aws s3 sync "{{ $uri }}/" /model/ --no-progress \
+                                    --exclude "*.safetensors" --exclude "*.bin" --exclude "_COMPLETE"
+                                  ls -la /model
+                              resources:
+                                requests:
+                                  cpu: 100m
+                                  memory: 256Mi
+                                limits:
+                                  memory: 512Mi
+                              volumeMounts:
+                                - name: model
+                                  mountPath: /model
                           volumes:
-                            - name: models
-                              persistentVolumeClaim:
-                                claimName: llm-models
-                                readOnly: true
+                            - name: model
+                              emptyDir:
+                                sizeLimit: 1Gi
 
                     # ── Prefill: TP=2 across two nodes ──────────────────────────
                     - name: prefill
@@ -169,17 +282,18 @@ spec:
                       replicas: 1
                       # Two pods, one per node, each holding half the model.
                       # Grove creates them as a gang and KAI places both or
-                      # neither (finding 4). Immutable after creation.
+                      # neither (compatibility.md, "Tensor parallelism across nodes"). Immutable after creation.
                       multinode:
                         nodeCount: 2
                       # /dev/shm for NCCL. Counts against the memory limit.
                       sharedMemorySize: 1Gi
                       podTemplate:
                         spec:
+                          serviceAccountName: model-reader
                           nodeSelector:
                             llm-inference/role: prefill
                           # Exact value: a prefill pod cannot land on the decode
-                          # pool, and vice versa (finding 11).
+                          # pool, and vice versa (compatibility.md, "Taints").
                           tolerations:
                             - key: nvidia.com/gpu
                               operator: Equal
@@ -194,7 +308,7 @@ spec:
                               # its docs say not to set them by hand.
                               args:
                                 - --model-path
-                                - /models/{{ .serving }}/{{ $m.revision }}
+                                - "{{ $uri }}"
                                 - --served-model-name
                                 - "{{ $m.servedName }}"
                                 # Tensor parallelism: 2 GPUs, one per pod.
@@ -220,8 +334,48 @@ spec:
                                 # The model's native window is 40,960 tokens.
                                 - --context-length
                                 - "{{ $m.contextLength }}"
+                                # Deliberately small device pool, prefill only,
+                                # set per model in config/model.yaml: enough
+                                # for the weights plus a KV pool demo traffic
+                                # fills (~70k tokens per rank for 0.6B at 0.2,
+                                # ~52k for 8B at 0.5). At 0.85 a demo would
+                                # never push a block out of GPU memory and
+                                # HiCache's lower tiers would sit empty. Decode
+                                # keeps 0.85 (compatibility.md, "HiCache").
                                 - --mem-fraction-static
-                                - "0.85"
+                                - "{{ $m.prefillMemFraction }}"
+                                # ── HiCache (compatibility.md, "HiCache") ──
+                                # L2: pinned host RAM. 6 GB per rank is ~100k
+                                # tokens, larger than the device pool, as
+                                # SGLang expects. A fixed size, not
+                                # --hicache-ratio: the ratio scales with the
+                                # GPU pool and the pod's memory limit does not.
+                                - --enable-hierarchical-cache
+                                - --hicache-size
+                                - "6"
+                                # The page-major host layout Mooncake needs.
+                                - --hicache-mem-layout
+                                - page_first
+                                # Every page written to GPU is copied down at
+                                # once, so L2/L3 always hold it.
+                                - --hicache-write-policy
+                                - write_through
+                                # Stop waiting on an L3 prefetch after a
+                                # deadline; Mooncake's guide recommends it.
+                                - --hicache-storage-prefetch-policy
+                                - timeout
+                                # L3: the shared Mooncake pool.
+                                - --hicache-storage-backend
+                                - mooncake
+                                # protocol and metadata_server must be set:
+                                # SGLang defaults to rdma, and there is no
+                                # RDMA here. global_segment_size 0: the
+                                # standalone store holds L3, not these pods.
+                                # Group semantics: recommended in Dynamo's
+                                # HiCache guide for the router's lookups.
+                                # local_hostname comes from the env below.
+                                - --hicache-storage-backend-extra-config
+                                - '{"master_server_address":"mooncake-master.llm-serving.svc.cluster.local:50051","metadata_server":"P2PHANDSHAKE","protocol":"tcp","device_name":"","global_segment_size":"0","enable_group_semantics":true}'
                                 # Qwen3 emits <tool_call> JSON (Hermes format).
                                 # Lets the endpoint return OpenAI tool_calls.
                                 - --dyn-tool-call-parser
@@ -257,47 +411,52 @@ spec:
                                 # memory on each side (compatibility.md, V4).
                                 - name: UCX_TLS
                                   value: tcp,cuda_copy
-                              # g6.xlarge: 4 vCPU, 16 GiB, roughly 14 GiB
-                              # allocatable after system reservations and the
-                              # node DaemonSets. One pod per node.
+                                # The address Mooncake's transfer engine
+                                # advertises for this rank. SGLang's default
+                                # is "localhost", which the store would dial
+                                # as itself. Read before extra-config.
+                                - name: MOONCAKE_LOCAL_HOSTNAME
+                                  valueFrom:
+                                    fieldRef:
+                                      fieldPath: status.podIP
+                              # g6.2xlarge: 8 vCPU, 32 GiB. SGLang only
+                              # allocates the L2 pool if the container's
+                              # remaining memory, minus a fixed 10 GiB it
+                              # keeps free, covers it: ~5 GiB process + 1 GiB
+                              # /dev/shm + 10 GiB + 6 GB L2 fits under 26 GiB
+                              # (compatibility.md, "HiCache"). One pod per node.
                               resources:
                                 requests:
                                   cpu: "3"
-                                  memory: 11Gi
+                                  memory: 22Gi
                                 limits:
-                                  memory: 13Gi
+                                  memory: 26Gi
                                   nvidia.com/gpu: "1"
-                              volumeMounts:
-                                - name: models
-                                  mountPath: /models
-                                  readOnly: true
-                          # The cache Job writes _COMPLETE last, into a
-                          # directory it renames into place, so this only
-                          # passes once the whole model is there. Reuses the
-                          # worker image: already pulled, nothing extra.
+                          # Holds the worker until the upload's _COMPLETE
+                          # marker is in S3, so serving enabled before the
+                          # upload waits here instead of crash-looping.
                           initContainers:
                             - name: wait-for-model
-                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
-                              command: ["/bin/sh", "-c"]
+                              image: amazon/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
+                              command: ["/bin/bash", "-c"]
                               args:
                                 - |
-                                  m=/models/{{ .serving }}/{{ $m.revision }}
-                                  until [ -f "$m/_COMPLETE" ]; do echo "waiting for $m"; sleep 10; done
-                              volumeMounts:
-                                - name: models
-                                  mountPath: /models
-                                  readOnly: true
-                          volumes:
-                            # 1.5 GB of weights, from EFS rather than a download
-                            # per pod.
-                            - name: models
-                              persistentVolumeClaim:
-                                claimName: llm-models
-                                readOnly: true
+                                  until aws s3api head-object --bucket "{{ .bucket }}" \
+                                      --key "{{ .serving }}/{{ $m.revision }}/_COMPLETE" >/dev/null 2>&1; do
+                                    echo "waiting for {{ $uri }}/_COMPLETE - run scripts/upload-model.sh"
+                                    sleep 15
+                                  done
+                              resources:
+                                requests:
+                                  cpu: 50m
+                                  memory: 64Mi
+                                limits:
+                                  memory: 256Mi
 
                     # ── Decode: TP=2 across two nodes ───────────────────────────
-                    # Same as prefill except the mode, the pool, and the
-                    # toleration value.
+                    # Same as prefill except the mode, the pool, the
+                    # toleration value, and no HiCache: decode keeps the
+                    # default 85% device pool and g6.xlarge's memory.
                     - name: decode
                       type: decode
                       replicas: 1
@@ -306,6 +465,7 @@ spec:
                       sharedMemorySize: 1Gi
                       podTemplate:
                         spec:
+                          serviceAccountName: model-reader
                           nodeSelector:
                             llm-inference/role: decode
                           tolerations:
@@ -319,7 +479,7 @@ spec:
                               command: ["python3", "-m", "dynamo.sglang"]
                               args:
                                 - --model-path
-                                - /models/{{ .serving }}/{{ $m.revision }}
+                                - "{{ $uri }}"
                                 - --served-model-name
                                 - "{{ $m.servedName }}"
                                 - --tp-size
@@ -358,6 +518,9 @@ spec:
                                   value: "1"
                                 - name: UCX_TLS
                                   value: tcp,cuda_copy
+                              # g6.xlarge: 4 vCPU, 16 GiB, roughly 14 GiB
+                              # allocatable after system reservations and the
+                              # node DaemonSets. One pod per node.
                               resources:
                                 requests:
                                   cpu: "3"
@@ -365,27 +528,23 @@ spec:
                                 limits:
                                   memory: 13Gi
                                   nvidia.com/gpu: "1"
-                              volumeMounts:
-                                - name: models
-                                  mountPath: /models
-                                  readOnly: true
                           initContainers:
                             - name: wait-for-model
-                              image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1@sha256:4db659bad63710970f7d578dd65ef24088e3645e8f9fab9452388fcd9c9715bb
-                              command: ["/bin/sh", "-c"]
+                              image: amazon/aws-cli:2.43.7@sha256:7c55c4b0a46756763006bc78766dcbcbb30f1642f26a5ec73b31af255bff12bd
+                              command: ["/bin/bash", "-c"]
                               args:
                                 - |
-                                  m=/models/{{ .serving }}/{{ $m.revision }}
-                                  until [ -f "$m/_COMPLETE" ]; do echo "waiting for $m"; sleep 10; done
-                              volumeMounts:
-                                - name: models
-                                  mountPath: /models
-                                  readOnly: true
-                          volumes:
-                            - name: models
-                              persistentVolumeClaim:
-                                claimName: llm-models
-                                readOnly: true
+                                  until aws s3api head-object --bucket "{{ .bucket }}" \
+                                      --key "{{ .serving }}/{{ $m.revision }}/_COMPLETE" >/dev/null 2>&1; do
+                                    echo "waiting for {{ $uri }}/_COMPLETE - run scripts/upload-model.sh"
+                                    sleep 15
+                                  done
+                              resources:
+                                requests:
+                                  cpu: 50m
+                                  memory: 64Mi
+                                limits:
+                                  memory: 256Mi
       destination:
         server: '{{.server}}'
         namespace: llm-serving

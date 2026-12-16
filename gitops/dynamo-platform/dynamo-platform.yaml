@@ -45,9 +45,22 @@ spec:
                 enabled: true
               # etcd and NATS stay at their default `install: false`. Dynamo
               # 1.7 discovers workers through the Kubernetes API and uses
-              # TCP/ZMQ for its request and event planes (finding 1).
+              # TCP/ZMQ for its request and event planes (compatibility.md, "Discovery without etcd or NATS").
 
             dynamo-operator:
+              # PodMonitors for the frontend and workers, created in
+              # dynamo-system and selecting pods in any namespace. `true`, not
+              # the default auto-detect: ArgoCD renders with `helm template`,
+              # where the chart can't see the Prometheus CRDs. The label is
+              # the platform Prometheus's podMonitorSelector; without it the
+              # PodMonitors exist but are never scraped.
+              dynamo:
+                metrics:
+                  podMonitors:
+                    enabled: true
+                    labels:
+                      release: prometheus
+
               controllerManager:
                 # The chart takes tolerations and affinity here but no
                 # nodeSelector, hence the required node affinity.

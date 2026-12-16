@@ -32,10 +32,10 @@ spec:
       source:
         # Grove turns a multinode Dynamo component into a PodCliqueSet and
         # expresses "both pods of a TP pair, or neither" as a PodGang, which
-        # KAI Scheduler then places as a unit. See compatibility.md, finding 4.
+        # KAI Scheduler then places as a unit. See compatibility.md, "Tensor parallelism across nodes".
         #
         # Pinned to the version dynamo-platform 1.7.1 declares, not Grove's
-        # latest (finding 2).
+        # latest (compatibility.md, "Grove and KAI versions").
         repoURL: ghcr.io/ai-dynamo/grove
         chart: grove-charts
         targetRevision: v0.2.0-beta1

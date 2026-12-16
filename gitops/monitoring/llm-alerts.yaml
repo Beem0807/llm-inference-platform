@@ -1,0 +1,309 @@
+# Two ApplicationSets, two PrometheusRules:
+#
+#   llm-alerts-serving  only while llm-serving=enabled. Without the gate,
+#                       "model not ready" would fire every time serving is
+#                       switched off on purpose.
+#   llm-alerts-gpu      always. Its job is to notice GPU nodes when nothing
+#                       should be running on them.
+#
+# Every rule carries `notify: slack` on the ALERT: that label is what the
+# platform's AlertmanagerConfig routes on. `release: prometheus` on the
+# PrometheusRule's metadata is what makes the Prometheus Operator load it.
+# Thresholds are starting points for a demo, not tuned SLOs.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-alerts-serving
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            llm-serving: enabled
+  template:
+    metadata:
+      name: 'llm-alerts-serving-{{.nameNormalized}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-alerts-serving
+          values: |
+            resources:
+              # Metric sources (compatibility.md, "Monitoring"):
+              #   dynamo_*, dynamo_component_*  Dynamo frontend, scraped by the
+              #                                 dynamo-platform chart's PodMonitor
+              #                                 (job dynamo-system/dynamo-frontend)
+              #   sglang:*                      SGLang workers via Dynamo's system
+              #                                 port (job dynamo-system/dynamo-worker)
+              #   master_*                      Mooncake master (gitops/mooncake/)
+              #   kube_*                        kube-state-metrics
+              - apiVersion: monitoring.coreos.com/v1
+                kind: PrometheusRule
+                metadata:
+                  name: llm-serving
+                  namespace: monitoring
+                  labels:
+                    release: prometheus
+                    app.kubernetes.io/part-of: llm-inference-platform
+                spec:
+                  groups:
+                    - name: llm-serving
+                      rules:
+                        # The model is not servable. 30m because a cold start
+                        # (node launch, 16 GB image pull, model load) takes a
+                        # while; the absent() arm covers a frontend that isn't
+                        # being scraped at all.
+                        - alert: LLMModelNotReady
+                          expr: |
+                            max(dynamo_frontend_model_ready{namespace="llm-serving"}) < 1
+                            or absent(dynamo_frontend_model_ready{namespace="llm-serving"})
+                          for: 30m
+                          labels:
+                            severity: critical
+                            notify: slack
+                          annotations:
+                            summary: The LLM endpoint cannot serve requests
+                            description: >-
+                              The Dynamo frontend reports no complete prefill + decode
+                              topology for 30 minutes, or is not being scraped. Check
+                              `kubectl get pods -n llm-serving` and the worker logs.
+
+                        # Errors, not cancellations. Ignored below 0.05 req/s
+                        # so one failure in a quiet demo doesn't page.
+                        - alert: LLMHighErrorRate
+                          expr: |
+                            (
+                              sum(rate(dynamo_frontend_requests_total{namespace="llm-serving",status="error",error_type!="cancelled"}[10m]))
+                              / sum(rate(dynamo_frontend_requests_total{namespace="llm-serving"}[10m]))
+                            ) > 0.05
+                            and sum(rate(dynamo_frontend_requests_total{namespace="llm-serving"}[10m])) > 0.05
+                          for: 10m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: More than 5% of LLM requests are failing
+                            description: >-
+                              {{ `{{ printf "%.1f" (mul $value 100) }}` }}% of requests
+                              ended in an error over 10 minutes (client cancellations
+                              excluded).
+
+                        - alert: LLMSlowTimeToFirstToken
+                          expr: |
+                            histogram_quantile(0.95,
+                              sum by (le) (rate(dynamo_frontend_time_to_first_token_seconds_bucket{namespace="llm-serving"}[10m]))
+                            ) > 5
+                          for: 15m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: p95 time to first token is above 5 s
+                            description: >-
+                              p95 TTFT has been {{ `{{ printf "%.1f" $value }}` }} s for
+                              15 minutes. Check prefill queue depth on the dashboard.
+
+                        # Prefill → decode hand-off over NIXL failing.
+                        - alert: LLMKVTransferFailures
+                          expr: |
+                            sum(increase(sglang:num_transfer_failed_reqs_total{namespace="llm-serving"}[15m]))
+                            + sum(increase(sglang:num_bootstrap_failed_reqs_total{namespace="llm-serving"}[15m])) > 0
+                          for: 5m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: KV cache transfers between prefill and decode are failing
+                            description: >-
+                              SGLang counted failed KV transfers or bootstraps in the
+                              last 15 minutes. Check the decode worker log for NIXL/UCX
+                              errors.
+
+                        - alert: LLMPodRestarting
+                          expr: |
+                            increase(kube_pod_container_status_restarts_total{namespace="llm-serving"}[30m]) > 2
+                          for: 5m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: '{{ `{{ $labels.pod }}` }} keeps restarting'
+                            description: >-
+                              Container {{ `{{ $labels.container }}` }} in
+                              {{ `{{ $labels.pod }}` }} restarted more than twice in
+                              30 minutes.
+
+                    - name: llm-mooncake
+                      rules:
+                        - alert: MooncakeMasterDown
+                          expr: |
+                            max(up{namespace="llm-serving",job="llm-serving/mooncake-master"}) < 1
+                            or absent(up{namespace="llm-serving",job="llm-serving/mooncake-master"})
+                          for: 10m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: The Mooncake master is not being scraped
+                            description: >-
+                              HiCache's third tier and the router's shared-cache index
+                              depend on it. Serving continues without L3 hits.
+
+                        # The store registers its segment with the master; no
+                        # capacity means no store.
+                        - alert: MooncakeNoStoreCapacity
+                          expr: |
+                            max(master_total_capacity_bytes{namespace="llm-serving"}) == 0
+                          for: 10m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: No memory is mounted into the Mooncake pool
+                            description: >-
+                              The master reports zero capacity: the mooncake-store pod
+                              is down or never mounted its segment.
+
+                        - alert: LLMSharedCacheErrors
+                          expr: |
+                            sum(increase(dynamo_router_shared_cache_errors_total{namespace="llm-serving"}[15m])) > 0
+                          for: 5m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: The KV router cannot read Mooncake's event stream
+                            description: >-
+                              dynamo_router_shared_cache_errors_total increased. Check
+                              DYN_MOONCAKE_KV_EVENTS_ENDPOINT and the master.
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-alerts-gpu
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-wave: "12"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: monitoring
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+  template:
+    metadata:
+      name: 'llm-alerts-gpu-{{.nameNormalized}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: monitoring
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-alerts-gpu
+          values: |
+            resources:
+              - apiVersion: monitoring.coreos.com/v1
+                kind: PrometheusRule
+                metadata:
+                  name: llm-gpu
+                  namespace: monitoring
+                  labels:
+                    release: prometheus
+                    app.kubernetes.io/part-of: llm-inference-platform
+                spec:
+                  groups:
+                    - name: llm-gpu
+                      rules:
+                        # GPU nodes exist but no Pending or Running pod
+                        # requests a GPU. Karpenter removes empty GPU nodes
+                        # after 10 minutes, so 30 minutes means something is
+                        # holding them: a stuck NodeClaim, a non-GPU pod, or a
+                        # disruption budget.
+                        - alert: LLMIdleGPUNodes
+                          expr: |
+                            sum(kube_node_status_capacity{resource="nvidia_com_gpu"}) > 0
+                            and on()
+                            (
+                              sum(
+                                kube_pod_container_resource_requests{resource="nvidia_com_gpu"}
+                                * on(namespace, pod) group_left()
+                                (max by (namespace, pod) (kube_pod_status_phase{phase=~"Pending|Running"}) == 1)
+                              ) or vector(0)
+                            ) == 0
+                          for: 30m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: GPU nodes are running with nothing using them
+                            description: >-
+                              {{ `{{ printf "%.0f" $value }}` }} GPU(s) have had no
+                              GPU pod for 30 minutes. Check `kubectl get nodeclaims`
+                              and what is still scheduled on those nodes.
+
+                        # DCGM_FI_DEV_XID_ERRORS holds the last XID code seen;
+                        # non-zero means the driver reported a GPU error.
+                        - alert: GPUXidError
+                          expr: |
+                            max by (Hostname, gpu) (max_over_time(DCGM_FI_DEV_XID_ERRORS[10m])) > 0
+                          for: 0m
+                          labels:
+                            severity: warning
+                            notify: slack
+                          annotations:
+                            summary: 'GPU XID error on {{ `{{ $labels.Hostname }}` }}'
+                            description: >-
+                              XID {{ `{{ printf "%.0f" $value }}` }} on GPU
+                              {{ `{{ $labels.gpu }}` }}. See NVIDIA's XID catalog; some
+                              codes need the node replaced.
+      destination:
+        server: '{{.server}}'
+        namespace: monitoring
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

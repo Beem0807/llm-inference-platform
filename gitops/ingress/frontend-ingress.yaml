@@ -1,0 +1,166 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-ingress
+  namespace: argocd
+  annotations:
+    # Wave 11: after the serving graph (10), whose operator creates the
+    # qwen3-frontend Service this routes to.
+    argocd.argoproj.io/sync-wave: "11"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: ingress
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    - clusters:
+        # The same gate as the serving graph: the ALB exists only while
+        # serving does. Removing llm-serving deletes this Application, the
+        # finalizer deletes the Ingress, and the load balancer controller
+        # deletes the ALB - so nothing public, and no ALB-hours, while the
+        # GPUs are off.
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            llm-serving: enabled
+        values:
+          domainName: '{{index .metadata.annotations "domain-name"}}'
+
+          # ── Who may reach the endpoint ─────────────────────────────────────
+          #
+          # From the cluster Secret, never from Git, for the same two reasons
+          # as mlops-platform's mlops-demo-inbound-cidrs: it is an operator's
+          # address, not a property of the application, and this repository
+          # is public.
+          #
+          # Fails CLOSED. mlops-platform renders a missing annotation as an
+          # empty string, and an empty inbound-cidrs means 0.0.0.0/0. Here a
+          # missing annotation renders a placeholder that is not a CIDR, so
+          # the load balancer controller refuses the Ingress and creates no
+          # ALB at all (compatibility.md, "Public endpoint"; V12).
+          demoInboundCidrs: '{{ index .metadata.annotations "llm-demo-inbound-cidrs" | default "llm-demo-inbound-cidrs-not-set" }}'
+  template:
+    metadata:
+      name: 'llm-ingress-{{.nameNormalized}}'
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: ingress
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-ingress
+          values: |
+            {{- /* Belt and braces: an explicit 0.0.0.0/0 also fails closed. */}}
+            {{- $cidrs := .values.demoInboundCidrs }}
+            {{- if regexMatch `(^|,)\s*0\.0\.0\.0/0\s*(,|$)` $cidrs }}
+            {{- $cidrs = "refusing-0.0.0.0/0-set-a-narrower-llm-demo-inbound-cidrs" }}
+            {{- end }}
+            resources:
+              # ══════════════════════════════════════════════════════════════
+              # The public endpoint: an ALB in front of the Dynamo frontend.
+              #
+              #   client ──HTTPS──▶ ALB (platform's AWS Load Balancer Controller)
+              #                      │  inbound-cidrs: one allowlisted address
+              #                      │  only /v1/chat/completions and /v1/models
+              #                      ▼
+              #                 qwen3-frontend:8000 (pod IPs, target-type ip)
+              #
+              # The same shape as the platform's ArgoCD Ingress and
+              # mlops-platform's predictor: the hostname sits under
+              # *.platform.<domain>, so ExternalDNS publishes the record and
+              # the controller finds the platform's ACM wildcard certificate by
+              # host - no certificate-arn, no DNS changes here.
+              # ══════════════════════════════════════════════════════════════
+              - apiVersion: networking.k8s.io/v1
+                kind: Ingress
+                metadata:
+                  name: llm
+                  namespace: llm-serving
+                  annotations:
+                    # Public so the demo is reachable without a VPN or a
+                    # port-forward - and paired with inbound-cidrs, so
+                    # "reachable" means one address. The frontend has no
+                    # authentication of its own; demo-tradeoffs.md records
+                    # what production would put in front of it.
+                    alb.ingress.kubernetes.io/scheme: internet-facing
+
+                    # The security-group rule on both listeners. Never empty
+                    # (see the generator values) and never 0.0.0.0/0 (see the
+                    # guard above). scripts/verify.py fails the build if
+                    # internet-facing ever appears without it.
+                    alb.ingress.kubernetes.io/inbound-cidrs: '{{ $cidrs }}'
+
+                    # Straight to pod IPs, skipping kube-proxy and NodePorts:
+                    # the frontend runs on its own CPU pool, and a rollout's
+                    # new frontend pod registers directly.
+                    alb.ingress.kubernetes.io/target-type: ip
+                    alb.ingress.kubernetes.io/backend-protocol: HTTP
+
+                    # TLS, and a redirect for anyone who types http://.
+                    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP":80},{"HTTPS":443}]'
+                    alb.ingress.kubernetes.io/ssl-redirect: "443"
+
+                    # The frontend's readiness endpoint - the same one the
+                    # operator's readiness probe uses - so the ALB and
+                    # Kubernetes agree on when the frontend can take traffic.
+                    alb.ingress.kubernetes.io/healthcheck-path: /health
+
+                    # Streaming responses. A chat completion with
+                    # stream: true holds one connection open for the whole
+                    # generation, and the ALB's 60 s default idle timeout
+                    # cuts a long one off mid-answer.
+                    #
+                    # Deregistration delay: 30 s instead of 300, so a
+                    # replaced frontend pod stops receiving traffic promptly
+                    # during a rollout. Long enough for an in-flight
+                    # non-streaming request at this model size.
+                    alb.ingress.kubernetes.io/load-balancer-attributes: idle_timeout.timeout_seconds=300,routing.http.drop_invalid_header_fields.enabled=true
+                    alb.ingress.kubernetes.io/target-group-attributes: deregistration_delay.timeout_seconds=30
+
+                    # Attributable in the AWS console and in cleanup.
+                    alb.ingress.kubernetes.io/tags: Workload=llm,Component=ingress
+                spec:
+                  ingressClassName: alb
+                  tls:
+                    - hosts:
+                        - "llm.platform.{{ .values.domainName }}"
+                  rules:
+                    - host: "llm.platform.{{ .values.domainName }}"
+                      http:
+                        # Exact paths, not a / prefix. The frontend's port
+                        # also serves /metrics, /health and /live; none of
+                        # those belong on the internet. Anything not listed gets the ALB's
+                        # default 404 without reaching the pod.
+                        paths:
+                          - path: /v1/chat/completions
+                            pathType: Exact
+                            backend:
+                              service:
+                                name: qwen3-frontend
+                                port:
+                                  name: http
+                          - path: /v1/models
+                            pathType: Exact
+                            backend:
+                              service:
+                                name: qwen3-frontend
+                                port:
+                                  name: http
+      destination:
+        server: '{{.server}}'
+        namespace: llm-serving
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true

@@ -107,7 +107,7 @@ spec:
             # serviceMonitorSelectorNilUsesHelmValues: false, so it picks up
             # this ServiceMonitor with no extra labels. GPU utilisation,
             # memory, power, temperature and XID errors arrive as DCGM_FI_*
-            # series. The phase 5 dashboards and alerts are built on these.
+            # series.
             dcgmExporter:
               serviceMonitor:
                 enabled: true

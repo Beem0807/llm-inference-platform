@@ -34,7 +34,7 @@ spec:
         # kube-scheduler.
         #
         # Pinned to the version dynamo-platform 1.7.1 bundles (v0.17.0), not
-        # KAI's latest (compatibility.md, finding 3).
+        # KAI's latest (compatibility.md, "Grove and KAI versions").
         repoURL: ghcr.io/kai-scheduler/kai-scheduler
         chart: kai-scheduler
         targetRevision: v0.17.0

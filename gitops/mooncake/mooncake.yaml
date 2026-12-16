@@ -1,0 +1,358 @@
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: llm-mooncake
+  namespace: argocd
+  annotations:
+    # Wave 9: just before the serving graph (10). The prefill workers connect
+    # to the master when they start, and the frontend subscribes to its KV
+    # event stream. Waves don't wait across ApplicationSets, so both sides
+    # also retry on their own; the wave only gets the order right on a
+    # fresh sync.
+    argocd.argoproj.io/sync-wave: "9"
+  labels:
+    app.kubernetes.io/part-of: llm-inference-platform
+    app.kubernetes.io/managed-by: argocd
+    app.kubernetes.io/component: mooncake
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  generators:
+    # The same gate as the serving graph (gitops/serving/qwen3-disagg.yaml):
+    # Mooncake exists only while the graph does. Without the label there is
+    # nothing to cache for, and the store's 8 GB would hold an llm-cpu node up
+    # for nothing.
+    - clusters:
+        selector:
+          matchLabels:
+            argocd.argoproj.io/secret-type: cluster
+            llm-serving: enabled
+  template:
+    metadata:
+      name: 'llm-mooncake-{{.nameNormalized}}'
+      # Removing the label deletes the Application, and this deletes what it
+      # deployed, as for the graph.
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+      labels:
+        app.kubernetes.io/part-of: llm-inference-platform
+        app.kubernetes.io/managed-by: argocd
+        app.kubernetes.io/component: mooncake
+    spec:
+      project: llm
+      source:
+        repoURL: https://github.com/Beem0807/eks-gitops-platform.git
+        targetRevision: main
+        path: charts/raw
+        helm:
+          releaseName: llm-mooncake
+          values: |
+            resources:
+              # ════════════════════════════════════════════════════════════════
+              # Mooncake: HiCache's third KV tier, shared by every prefill worker.
+              #
+              #   L1  GPU HBM          per worker, SGLang's radix cache
+              #   L2  pinned host RAM  per worker, --hicache-size
+              #   L3  Mooncake         shared, this file
+              #
+              #   prefill ranks ──put/get pages (TCP)──▶ mooncake-store (8 GB)
+              #         │                                      │ registers segment
+              #         └──── object metadata ───▶ mooncake-master ◀──┘
+              #                                      │ KV events (ZMQ PUB :5557)
+              #                                      ▼
+              #                         Dynamo frontend (KV router)
+              #
+              # The master only keeps metadata: which object lives in which
+              # segment. Pages move directly between a prefill rank and the
+              # store. The master also publishes an event for every object
+              # stored or removed, which is what lets the router credit a
+              # worker for blocks it can fetch from L3 rather than recompute
+              # (compatibility.md, "Mooncake").
+              #
+              # Both run on the llm-cpu pool: they are part of the inference
+              # graph, so they go on this repo's workload pools, and they
+              # need RAM, not a GPU (compatibility.md, "Mooncake").
+              #
+              # Image: Mooncake's own master image, 110 MB, built from the same
+              # PyPI wheel (mooncake-transfer-engine-cuda13 0.3.14) the
+              # sglang-runtime image depends on. It carries a stub libcuda, so
+              # the CUDA build loads on a node with no GPU. The 16 GB runtime
+              # image would not fit the CPU pool's 40 GiB disk next to the
+              # frontend (compatibility.md, "Frontend").
+              # ════════════════════════════════════════════════════════════════
+
+              # ── Master ─────────────────────────────────────────────────────
+              - apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: mooncake-master
+                  namespace: llm-serving
+                  labels:
+                    app.kubernetes.io/name: mooncake-master
+                    app.kubernetes.io/part-of: llm-inference-platform
+                  annotations:
+                    # Before the store, which registers with it at startup
+                    # and exits if it can't.
+                    argocd.argoproj.io/sync-wave: "0"
+                spec:
+                  # One master. Its state is metadata only: after a restart the
+                  # store re-registers its segment and the index refills as
+                  # workers write. Nothing in serving depends on L3 hits, so
+                  # a lost index costs cache hits, not requests. Recreate, so
+                  # two masters never run side by side with a store split
+                  # between them.
+                  replicas: 1
+                  strategy:
+                    type: Recreate
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: mooncake-master
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: mooncake-master
+                        app.kubernetes.io/part-of: llm-inference-platform
+                    spec:
+                      nodeSelector:
+                        llm-inference/role: cpu
+                      tolerations:
+                        - key: llm-inference/role
+                          operator: Equal
+                          value: cpu
+                          effect: NoSchedule
+                      securityContext:
+                        # The image's own non-root user.
+                        runAsNonRoot: true
+                        runAsUser: 65532
+                        runAsGroup: 65532
+                        seccompProfile:
+                          type: RuntimeDefault
+                      containers:
+                        - name: master
+                          image: kvcacheai/mooncake:0.3.14-cuda13@sha256:43b0ae9d1c607e4e71c0146193fec877bac5208be072a8a78438a19377911889
+                          # args, not command: the image's entrypoint is tini,
+                          # which forwards SIGTERM to the master.
+                          args:
+                            - mooncake_master
+                            - --rpc_port=50051
+                            # /metrics and the /health probe below share
+                            # this port.
+                            - --metrics_port=9003
+                            # The publisher from kvcache-ai/Mooncake#2214, compiled
+                            # into the release wheel (ENABLE_KV_EVENTS=ON). The
+                            # frontend's DYN_MOONCAKE_KV_EVENTS_ENDPOINT points
+                            # here.
+                            - --enable_kv_events=true
+                            - --kv_events_bind_endpoint=tcp://0.0.0.0:5557
+                            # The workers' --page-size. Informational in the
+                            # event; the router takes the page size from the
+                            # workers' registration and they must agree.
+                            - --kv_events_block_size=64
+                            # Start evicting at 95% full, the value Mooncake's
+                            # SGLang guide uses.
+                            - --eviction_high_watermark_ratio=0.95
+                          ports:
+                            - name: rpc
+                              containerPort: 50051
+                            - name: kv-events
+                              containerPort: 5557
+                            - name: metrics
+                              containerPort: 9003
+                          readinessProbe:
+                            httpGet:
+                              path: /health
+                              port: metrics
+                            periodSeconds: 10
+                          livenessProbe:
+                            tcpSocket:
+                              port: rpc
+                            initialDelaySeconds: 10
+                            periodSeconds: 20
+                          resources:
+                            requests:
+                              cpu: 100m
+                              memory: 256Mi
+                            limits:
+                              memory: 1Gi
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            readOnlyRootFilesystem: true
+                            capabilities:
+                              drop: ["ALL"]
+                          volumeMounts:
+                            - name: tmp
+                              mountPath: /tmp
+                      volumes:
+                        - name: tmp
+                          emptyDir:
+                            sizeLimit: 256Mi
+
+              - apiVersion: v1
+                kind: Service
+                metadata:
+                  name: mooncake-master
+                  namespace: llm-serving
+                  labels:
+                    app.kubernetes.io/name: mooncake-master
+                    app.kubernetes.io/part-of: llm-inference-platform
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "0"
+                spec:
+                  # Cluster-internal only. The admin port also answers
+                  # /get_all_keys and /query_key, which is why nothing here
+                  # is exposed through the ingress.
+                  type: ClusterIP
+                  selector:
+                    app.kubernetes.io/name: mooncake-master
+                  ports:
+                    - name: rpc
+                      port: 50051
+                      targetPort: rpc
+                    - name: kv-events
+                      port: 5557
+                      targetPort: kv-events
+                    - name: metrics
+                      port: 9003
+                      targetPort: metrics
+
+              # Scrapes the master's admin port (master_* metrics: L3
+              # capacity, allocated bytes, keys, evictions). The store isn't
+              # scraped; the segment it registers shows up here as capacity.
+              # Job label: llm-serving/mooncake-master.
+              - apiVersion: monitoring.coreos.com/v1
+                kind: PodMonitor
+                metadata:
+                  name: mooncake-master
+                  namespace: llm-serving
+                  labels:
+                    release: prometheus
+                    app.kubernetes.io/part-of: llm-inference-platform
+                spec:
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: mooncake-master
+                  podMetricsEndpoints:
+                    - port: metrics
+                      path: /metrics
+                      interval: 15s
+
+              # ── Store: the memory behind L3 ────────────────────────────────
+              - apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: mooncake-store
+                  namespace: llm-serving
+                  labels:
+                    app.kubernetes.io/name: mooncake-store
+                    app.kubernetes.io/part-of: llm-inference-platform
+                  annotations:
+                    argocd.argoproj.io/sync-wave: "1"
+                spec:
+                  # A standalone store, so the prefill workers contribute no
+                  # segment of their own (global_segment_size "0" in their
+                  # extra-config), so L3 is not tied to the prefill pods.
+                  # Recreate: two stores side by side would need 16 GB.
+                  replicas: 1
+                  strategy:
+                    type: Recreate
+                  selector:
+                    matchLabels:
+                      app.kubernetes.io/name: mooncake-store
+                  template:
+                    metadata:
+                      labels:
+                        app.kubernetes.io/name: mooncake-store
+                        app.kubernetes.io/part-of: llm-inference-platform
+                    spec:
+                      nodeSelector:
+                        llm-inference/role: cpu
+                      tolerations:
+                        - key: llm-inference/role
+                          operator: Equal
+                          value: cpu
+                          effect: NoSchedule
+                      securityContext:
+                        runAsNonRoot: true
+                        runAsUser: 65532
+                        runAsGroup: 65532
+                        seccompProfile:
+                          type: RuntimeDefault
+                      containers:
+                        - name: store
+                          image: kvcacheai/mooncake:0.3.14-cuda13@sha256:43b0ae9d1c607e4e71c0146193fec877bac5208be072a8a78438a19377911889
+                          args:
+                            # Mooncake's "real client": mounts a memory segment
+                            # into the pool and serves it. Flags from
+                            # mooncake-store/src/real_client_main.cpp @ v0.3.14.
+                            - mooncake_client
+                            # The address the transfer engine advertises to
+                            # peers. The default 0.0.0.0 is not dialable, so
+                            # the pod IP.
+                            - --host=$(POD_IP)
+                            - --port=50052
+                            - --master_server_address=mooncake-master.llm-serving.svc.cluster.local:50051
+                            # No metadata service: peers exchange transfer
+                            # metadata directly. Same value as the workers.
+                            - --metadata_server=P2PHANDSHAKE
+                            # No RDMA or EFA on these instances.
+                            - --protocol=tcp
+                            - --global_segment_size=8GB
+                            # Serves memory only; issues no gets or puts.
+                            - --local_buffer_size=0
+                            - --threads=2
+                          env:
+                            - name: POD_IP
+                              valueFrom:
+                                fieldRef:
+                                  fieldPath: status.podIP
+                          ports:
+                            - name: rpc
+                              containerPort: 50052
+                          readinessProbe:
+                            tcpSocket:
+                              port: rpc
+                            periodSeconds: 10
+                          livenessProbe:
+                            tcpSocket:
+                              port: rpc
+                            initialDelaySeconds: 15
+                            periodSeconds: 20
+                          # Guaranteed QoS: requests equal limits. The store
+                          # is the one pod on the node whose memory is the
+                          # point; it should be the last thing evicted. 8 GB
+                          # segment + the client's fixed 1 GiB buffer
+                          # allocator + the process.
+                          resources:
+                            requests:
+                              cpu: "1"
+                              memory: 10Gi
+                            limits:
+                              cpu: "1"
+                              memory: 10Gi
+                          securityContext:
+                            allowPrivilegeEscalation: false
+                            readOnlyRootFilesystem: true
+                            capabilities:
+                              drop: ["ALL"]
+                          volumeMounts:
+                            - name: tmp
+                              mountPath: /tmp
+                      volumes:
+                        - name: tmp
+                          emptyDir:
+                            sizeLimit: 256Mi
+      destination:
+        server: '{{.server}}'
+        namespace: llm-serving
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - ServerSideApply=true
+        retry:
+          limit: 10
+          backoff:
+            duration: 30s
+            factor: 2
+            maxDuration: 10m

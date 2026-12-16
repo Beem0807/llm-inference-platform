@@ -1,23 +1,23 @@
 # Demo trade-offs
 
-This repository shows **how** to deploy a disaggregated, tensor-parallel LLM
-serving stack on EKS. It is not tuned for performance. Every shortcut below was
-taken on purpose to keep the GPU bill near $3/hour. Each one names what a
-production deployment would do instead.
+This repository shows how to deploy a disaggregated, tensor-parallel LLM
+serving stack on EKS. It is not tuned for performance. The choices below keep
+the GPU cost down; each names what a production deployment would do instead.
 
 | Choice here | Why | Production would |
 |-------------|-----|------------------|
-| **g6.xlarge (1× L4) nodes** | Cheapest AWS GPU that runs the CUDA 13 SGLang image. g4dn's T4 lacks bf16 and FP8, and much of SGLang's kernel stack needs Ampere or newer. | Use multi-GPU nodes (p5/p6, or g6e.12xlarge at minimum) |
-| **TP=2 across two nodes** | No 2-GPU instance exists in the g4dn/g5/g6/g6e families. The sizes jump from 1 GPU to 4. Spanning nodes is the only way to show TP on single-GPU hardware. | Keep each TP group inside one node, on NVLink. TP syncs after every layer and is very sensitive to latency. |
-| **NIXL over TCP, no EFA** | g6.xlarge has no EFA, and EFA-capable GPU instances start in the tens of dollars an hour | Run NIXL over RDMA (EFA on AWS) so KV moves GPU-to-GPU without going through host memory |
-| **A 0.6B model that fits on one GPU many times over** | The aim is to show the mechanics. A tiny model keeps cross-node TP traffic and NIXL transfers small enough to be usable over TCP, cold starts short, and the upload from a laptop quick. Answers and tool calls are weak (compatibility.md, finding 20). | Size TP to the model: use TP where weights + KV cache don't fit on one GPU |
-| **Prefill and decode on identical instances** | Keeps the node pool definitions simple. The two pools still scale independently. | Choose per phase: compute-heavy for prefill, memory-bandwidth/HBM-heavy for decode |
-| **On-demand, scale-to-zero** | GPU nodes only exist during a demo | Reserved/Savings Plans capacity for the baseline, plus warm pools to hide cold starts |
-| **Model uploaded to S3 by a script on a laptop** | One manual prerequisite instead of an in-cluster pipeline, and nothing in the cluster gets write access to the bucket (compatibility.md, finding 12) | A model registry and a CI job that promote a pinned revision into the bucket |
-| **EFS for weights, elastic throughput** | Dynamo's documented EKS pattern; one shared copy, read-only for pods | FSx for Lustre, or preloaded local NVMe, once load time at scale matters |
-| **Rollout headroom is exactly one extra TP pair per pool** | Each GPU pool may grow from 2 to 4 nodes during a rollout, which fills the 32-vCPU quota exactly, so a model switch has no downtime but nothing else can surge at the same moment | Headroom sized for a rollout plus node replacement, and a stable model alias so clients don't change the `model` name on a switch |
-| **Public ALB, IP allowlist only** | Same model as mlops-platform: `inbound-cidrs` from the cluster Secret, never committed | Add authentication (API keys or OIDC) and per-key rate limits in front of the endpoint |
+| **Single-L4 g6 nodes** (g6.xlarge for decode, g6.2xlarge for prefill) | The cheapest AWS GPUs that run the CUDA 13 SGLang image. Prefill uses g6.2xlarge for its memory ([compatibility.md, HiCache](compatibility.md#hicache)). | Use multi-GPU nodes |
+| **TP=2 across two nodes** | The g5/g6/g6e families jump from 1 GPU to 4, so spanning nodes is the only way to show TP on single-GPU instances | Keep each TP group inside one node, on NVLink |
+| **NIXL over TCP, no EFA** | The g6.xlarge and g6.2xlarge sizes used here have no EFA | Run NIXL over RDMA (EFA on AWS) |
+| **A 0.6B model** | Keeps transfers, cold starts and the upload small. At this size TP=2 and disaggregation are shown working, not needed: one GPU would serve it faster. Answers and tool calls are weak ([Qwen3-0.6B](compatibility.md#qwen3-06b)). `qwen3-8b` is defined in `config/model.yaml` for a model where TP=2 does real work, but not served ([Qwen3-8B](compatibility.md#qwen3-8b)). | Size the model and TP to the use case: TP when the weights and KV cache outgrow one GPU |
+| **Prefill and decode on the same GPU type** | Keeps the node pools nearly identical | Pick hardware separately for prefill (compute) and decode (memory bandwidth) |
+| **On-demand, scale-to-zero** | GPU nodes only exist during a demo | Reserved capacity for the baseline |
+| **Model uploaded to S3 from a laptop** | One manual step, and nothing in the cluster can write to the bucket ([Model loading](compatibility.md#model-loading)) | A model registry and a CI job that promote a pinned revision |
+| **Weights streamed from S3 on every start** | No shared volume or copy step; the Run:ai Model Streamer reads straight into GPU memory, the ranks of a TP pair splitting the reads. The serving pods hold a read-only S3 role. | The same pattern scales; at hundreds of GB add a node-local cache, or FSx for Lustre with the same streamer |
+| **Rollout headroom of one TP pair per pool** | Room for a new pair to start beside the old one ([What the operator sets up](compatibility.md#what-the-operator-sets-up)) | Headroom for rollouts plus node replacement, and a stable model alias |
+| **A small prefill GPU KV pool** | `--mem-fraction-static` set per model (0.2 for 0.6B, 0.5 for 8B), so demo traffic reaches the host-RAM and Mooncake tiers ([HiCache](compatibility.md#hicache)) | Give the GPU pool what's left after weights and activations |
+| **One Mooncake master and one 8 GB store, over TCP** | Enough to show a shared L3 tier and tier-aware routing ([Mooncake](compatibility.md#mooncake)) | Mooncake's HA mode, more stores, RDMA |
+| **Public ALB with an IP allowlist only** | `inbound-cidrs` from the cluster Secret, failing closed ([Public endpoint](compatibility.md#public-endpoint)) | Authentication, rate limits and a WAF, or a private endpoint |
 
-What this means for numbers: latency and throughput measured here reflect
-cross-node TCP, not what Dynamo or SGLang can do. The repository makes no
-performance claims.
+Latency and throughput measured here reflect cross-node TCP on small GPUs. The
+repository makes no performance claims.

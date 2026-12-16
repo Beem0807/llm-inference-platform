@@ -29,6 +29,11 @@ spec:
   template:
     metadata:
       name: 'llm-nodepools-{{.nameNormalized}}'
+      # Removing the llm app (or this ApplicationSet) deletes the NodePools,
+      # and Karpenter drains and terminates their nodes. Without it they
+      # would be orphaned, still able to launch GPU instances.
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
       labels:
         app.kubernetes.io/part-of: llm-inference-platform
         app.kubernetes.io/managed-by: argocd
@@ -76,11 +81,12 @@ spec:
                     - tags:
                         karpenter.sh/discovery: "{{ .values.clusterName }}"
 
-                  # g6.xlarge has a 250 GB local NVMe disk. RAID0 puts the
+                  # g6.xlarge and g6.2xlarge have local NVMe (250 / 450 GB). RAID0 puts the
                   # kubelet and containerd directories on it, so the SGLang
-                  # runtime image (16 GB compressed) and the model weights land
-                  # on local NVMe instead of EBS: faster pulls and no EBS
-                  # throughput cap. On the CPU pool's instances, which have no
+                  # runtime image (16 GB compressed) unpacks onto local NVMe
+                  # instead of EBS: faster pulls and no EBS throughput cap.
+                  # The weights don't use it; they stream from S3 to the GPU.
+                  # On the CPU pool's instances, which have no
                   # instance store, the policy has no effect.
                   instanceStorePolicy: RAID0
 
@@ -135,9 +141,14 @@ spec:
                       expireAfter: Never
 
                       requirements:
+                        # g6.2xlarge, not g6.xlarge: the same L4, twice the
+                        # RAM (32 GiB). HiCache's host tier lives in this
+                        # pool's memory, and SGLang refuses to allocate it
+                        # unless the container keeps 10 GiB free beyond it;
+                        # 16 GiB nodes cannot (compatibility.md, "HiCache").
                         - key: node.kubernetes.io/instance-type
                           operator: In
-                          values: ["g6.xlarge"]
+                          values: ["g6.2xlarge"]
                         - key: karpenter.sh/capacity-type
                           operator: In
                           values: ["on-demand"]
@@ -158,25 +169,26 @@ spec:
                         reasons: ["Drifted"]
                       - nodes: "1"
 
-                  # Ceiling: 4 × g6.xlarge (4 vCPU, 1 GPU each) - twice what
+                  # Ceiling: 4 × g6.2xlarge (8 vCPU, 1 GPU each) - twice what
                   # serving uses. Steady state is one TP=2 pair (2 nodes). The
                   # headroom is for rollouts: when the worker spec changes (a
-                  # new model, a new flag), the Dynamo operator brings up the
-                  # new pair beside the old one and retires the old pair only
-                  # once the new one serves (compatibility.md, finding 17), so
-                  # a change rolls out with no downtime. Karpenter removes the
+                  # new model, a new flag), the Dynamo operator is documented
+                  # to bring up the new pair beside the old one and retire the
+                  # old pair once the new one serves (compatibility.md,
+                  # compatibility.md, "What the operator sets up"; unverified, V11). Karpenter removes the
                   # emptied nodes after consolidateAfter.
                   #
-                  # Both pools at their ceiling are 32 vCPU: exactly the
-                  # G-instance quota requested (finding 9). With a 16-vCPU
-                  # quota, a rollout's second pair fails with VcpuLimitExceeded
-                  # and the old pair keeps serving.
+                  # Both pools: 24 vCPU serving (2 × 8 + 2 × 4), 48 at their
+                  # caps (compatibility.md, "Node pools"). Without the quota for a new pair, its
+                  # NodeClaims fail with VcpuLimitExceeded.
                   limits:
-                    cpu: "16"
+                    cpu: "32"
                     nvidia.com/gpu: "4"
 
               # ── Decode pool ─────────────────────────────────────────────────
-              # Identical to prefill except for the role label and taint value.
+              # Identical to prefill except for the role label, the taint
+              # value, and the instance: decode runs no host cache, so
+              # g6.xlarge's 16 GiB is enough.
               - apiVersion: karpenter.sh/v1
                 kind: NodePool
                 metadata:
@@ -210,7 +222,7 @@ spec:
                       - nodes: "0"
                         reasons: ["Drifted"]
                       - nodes: "1"
-                  # Same ceiling and reason as llm-gpu-prefill.
+                  # Same ceiling and reason as llm-gpu-prefill: 4 × g6.xlarge.
                   limits:
                     cpu: "16"
                     nvidia.com/gpu: "4"
@@ -218,9 +230,9 @@ spec:
               # ── CPU pool ────────────────────────────────────────────────────
               #
               # For the inference graph's CPU workloads: the Dynamo frontend and
-              # router now, Mooncake (phase 4) later. The Planner is a
-              # controller, so it goes on the platform's core nodes instead
-              # (compatibility.md, finding 18).
+              # router, and Mooncake's master and store (gitops/mooncake/).
+              # Controllers go on the platform's core nodes instead
+              # (compatibility.md, "Placement").
               #
               # A pool of its own rather than the platform's shared `workload`
               # pool, because the frontend image (4.4 GB compressed, ~10 GB
@@ -250,10 +262,11 @@ spec:
                       expireAfter: 720h
                       requirements:
                         # Memory-optimised, 2 vCPU / 16 GiB. The frontend needs
-                        # only 1 vCPU / 2 GiB; the RAM is for Mooncake (phase
-                        # 4), whose store holds HiCache's third KV tier in
-                        # memory. Sized for both now, so phase 4 adds pods
-                        # rather than changing the pool. Three families so one
+                        # 1 vCPU / 2 GiB; the RAM is for the Mooncake store,
+                        # which holds HiCache's third KV tier (10 GiB,
+                        # Guaranteed). Frontend + store + master request
+                        # 2.1 vCPU, a little over one node's allocatable, so
+                        # this is usually two nodes. Three families so one
                         # AZ running short of one type does not block serving.
                         - key: node.kubernetes.io/instance-type
                           operator: In
@@ -263,7 +276,8 @@ spec:
                           values: ["on-demand"]
                   disruption:
                     # Unlike the GPU pools, packing these is safe: the
-                    # frontend is stateless and Mooncake rebuilds from workers.
+                    # frontend is stateless, and moving the store only costs
+                    # L3 cache hits (the workers recompute or use L2).
                     consolidationPolicy: WhenEmptyOrUnderutilized
                     consolidateAfter: 10m
                     budgets:

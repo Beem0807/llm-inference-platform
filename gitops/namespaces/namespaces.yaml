@@ -70,12 +70,10 @@ spec:
                   app.kubernetes.io/component: scheduler
 
               # The inference graph (frontend, router, prefill and decode
-              # workers, Planner, Mooncake) and its model cache (the Crossplane
-              # S3 bucket and EFS file system, the volume claim and the copy
-              # Job). The inference pods sit behind the public ingress and hold
-              # no AWS identity: they read weights from EFS. The one AWS
-              # identity in the namespace is the copy Job's read-only S3 role,
-              # trusted by its ServiceAccount alone.
+              # workers, Mooncake) and the model's Crossplane S3 bucket. The
+              # one AWS identity in the namespace is the serving pods'
+              # read-only S3 role, trusted by their ServiceAccount
+              # (model-reader) alone; Mooncake runs without it.
               - name: llm-serving
                 labels:
                   app.kubernetes.io/component: serving
