@@ -6,8 +6,8 @@ this repo can never launch a GPU instance.
 
 | NodePool | Instance | Taint | Runs | Limit |
 |----------|----------|-------|------|-------|
-| `llm-gpu-prefill` | g6.2xlarge (1 × L4, 8 vCPU, 32 GiB) | `nvidia.com/gpu=prefill` | Prefill workers | 4 GPUs |
-| `llm-gpu-decode` | g6.xlarge (1 × L4, 4 vCPU, 16 GiB) | `nvidia.com/gpu=decode` | Decode workers | 4 GPUs |
+| `llm-gpu-prefill` | g6.2xlarge (1 × L4, 8 vCPU, 32 GiB); g5.2xlarge (A10G) when g6 is out of capacity | `nvidia.com/gpu=prefill` | Prefill workers | 4 GPUs |
+| `llm-gpu-decode` | g6.xlarge (1 × L4, 4 vCPU, 16 GiB); g5.xlarge (A10G) when g6 is out of capacity | `nvidia.com/gpu=decode` | Decode workers | 4 GPUs |
 | `llm-cpu` | r6a / r7a / r6i `.large` (2 vCPU, 16 GiB) | `llm-inference/role=cpu` | Dynamo frontend, Mooncake | 4 vCPU |
 
 All On-Demand. Each node carries the label `llm-inference/role`, set to
@@ -26,7 +26,7 @@ All On-Demand. Each node carries the label `llm-inference/role`, set to
 - **Disk.** The local NVMe on GPU nodes is set up as RAID0 for container
   images; the model weights stream from S3, not this disk. CPU nodes get a
   40 GiB root volume for the 4.4 GB frontend image.
-- **AMI.** The EC2NodeClass uses `al2023@latest`. On g6 instances that is the
+- **AMI.** The EC2NodeClass uses `al2023@latest`. On g6 and g5 instances that is the
   NVIDIA AMI, which provides the driver and the container toolkit.
 - **Limits.** Each GPU pool allows twice what serving uses, so a rollout can
   start new workers beside the old ones. The account's GPU vCPU quota also

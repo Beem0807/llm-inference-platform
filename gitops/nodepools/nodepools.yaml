@@ -81,7 +81,8 @@ spec:
                     - tags:
                         karpenter.sh/discovery: "{{ .values.clusterName }}"
 
-                  # g6.xlarge and g6.2xlarge have local NVMe (250 / 450 GB). RAID0 puts the
+                  # The GPU types have local NVMe (250 / 450 GB on the xlarge /
+                  # 2xlarge of either family). RAID0 puts the
                   # kubelet and containerd directories on it, so the SGLang
                   # runtime image (16 GB compressed) unpacks onto local NVMe
                   # instead of EBS: faster pulls and no EBS throughput cap.
@@ -146,9 +147,16 @@ spec:
                         # pool's memory, and SGLang refuses to allocate it
                         # unless the container keeps 10 GiB free beyond it;
                         # 16 GiB nodes cannot (compatibility.md, "HiCache").
+                        #
+                        # g5.2xlarge is the fallback when AWS has no g6.2xlarge
+                        # in either AZ (InsufficientInstanceCapacity): the
+                        # same 8 vCPU, 32 GiB and NVMe, with a 24 GB A10G
+                        # instead of the L4. Karpenter launches the cheaper
+                        # available type, so g6 while there is any
+                        # (compatibility.md, "Node pools").
                         - key: node.kubernetes.io/instance-type
                           operator: In
-                          values: ["g6.2xlarge"]
+                          values: ["g6.2xlarge", "g5.2xlarge"]
                         - key: karpenter.sh/capacity-type
                           operator: In
                           values: ["on-demand"]
@@ -175,8 +183,8 @@ spec:
                   # new model, a new flag), the Dynamo operator is documented
                   # to bring up the new pair beside the old one and retire the
                   # old pair once the new one serves (compatibility.md,
-                  # compatibility.md, "What the operator sets up"; unverified, V11). Karpenter removes the
-                  # emptied nodes after consolidateAfter.
+                  # "What the operator sets up"; unverified, V11). Karpenter
+                  # removes the emptied nodes after consolidateAfter.
                   #
                   # Both pools: 24 vCPU serving (2 × 8 + 2 × 4), 48 at their
                   # caps (compatibility.md, "Node pools"). Without the quota for a new pair, its
@@ -188,7 +196,8 @@ spec:
               # ── Decode pool ─────────────────────────────────────────────────
               # Identical to prefill except for the role label, the taint
               # value, and the instance: decode runs no host cache, so
-              # g6.xlarge's 16 GiB is enough.
+              # g6.xlarge's 16 GiB is enough, with g5.xlarge as the fallback
+              # for the same reason as prefill's.
               - apiVersion: karpenter.sh/v1
                 kind: NodePool
                 metadata:
@@ -211,7 +220,7 @@ spec:
                       requirements:
                         - key: node.kubernetes.io/instance-type
                           operator: In
-                          values: ["g6.xlarge"]
+                          values: ["g6.xlarge", "g5.xlarge"]
                         - key: karpenter.sh/capacity-type
                           operator: In
                           values: ["on-demand"]
@@ -222,7 +231,8 @@ spec:
                       - nodes: "0"
                         reasons: ["Drifted"]
                       - nodes: "1"
-                  # Same ceiling and reason as llm-gpu-prefill: 4 × g6.xlarge.
+                  # Same ceiling and reason as llm-gpu-prefill: 4 nodes of
+                  # 4 vCPU, either family.
                   limits:
                     cpu: "16"
                     nvidia.com/gpu: "4"

@@ -10,8 +10,9 @@ and adds nothing until the platform's `optional/llm/` Application is applied.
 
 ### GPU availability and quota
 
-g6.xlarge (decode) and g6.2xlarge (prefill) must be offered in the cluster's
-region, and the account needs vCPU quota for them. Serving runs 24 vCPU
+g6.xlarge (decode) and g6.2xlarge (prefill), or their g5 fallbacks (g5.xlarge,
+g5.2xlarge), must be offered in the cluster's region, and the account needs
+vCPU quota for them; both families count against the same quota. Serving runs 24 vCPU
 (2 × 8 + 2 × 4). A rollout can reach 48 ("Rollouts" below).
 
 ```bash
@@ -20,7 +21,7 @@ REGION=ap-south-1
 # Which AZs offer the two GPU instance types?
 aws ec2 describe-instance-type-offerings --region "$REGION" \
   --location-type availability-zone \
-  --filters Name=instance-type,Values=g6.xlarge,g6.2xlarge \
+  --filters Name=instance-type,Values=g6.xlarge,g6.2xlarge,g5.xlarge,g5.2xlarge \
   --query 'InstanceTypeOfferings[].[InstanceType,Location]' --output text
 
 # Current quota: "Running On-Demand G and VT instances" (counted in vCPUs)

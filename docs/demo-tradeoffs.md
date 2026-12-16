@@ -6,7 +6,7 @@ the GPU cost down; each names what a production deployment would do instead.
 
 | Choice here | Why | Production would |
 |-------------|-----|------------------|
-| **Single-L4 g6 nodes** (g6.xlarge for decode, g6.2xlarge for prefill) | The cheapest AWS GPUs that run the CUDA 13 SGLang image. Prefill uses g6.2xlarge for its memory ([compatibility.md, HiCache](compatibility.md#hicache)). | Use multi-GPU nodes |
+| **Single-L4 g6 nodes** (g6.xlarge for decode, g6.2xlarge for prefill), with same-sized single-A10G g5 as a fallback | The cheapest AWS GPUs that run the CUDA 13 SGLang image; g5 only when EC2 has no g6 capacity. Prefill uses g6.2xlarge for its memory ([compatibility.md, HiCache](compatibility.md#hicache)). | Use multi-GPU nodes |
 | **TP=2 across two nodes** | The g5/g6/g6e families jump from 1 GPU to 4, so spanning nodes is the only way to show TP on single-GPU instances | Keep each TP group inside one node, on NVLink |
 | **NIXL over TCP, no EFA** | The g6.xlarge and g6.2xlarge sizes used here have no EFA | Run NIXL over RDMA (EFA on AWS) |
 | **A 0.6B model** | Keeps transfers, cold starts and the upload small. At this size TP=2 and disaggregation are shown working, not needed: one GPU would serve it faster. Answers and tool calls are weak ([Qwen3-0.6B](compatibility.md#qwen3-06b)). `qwen3-8b` is defined in `config/model.yaml` for a model where TP=2 does real work, but not served ([Qwen3-8B](compatibility.md#qwen3-8b)). | Size the model and TP to the use case: TP when the weights and KV cache outgrow one GPU |

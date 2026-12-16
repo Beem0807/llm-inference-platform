@@ -21,7 +21,7 @@ when the platform's `optional/llm/` Application is applied.
 
 | Concept | What it does here | Where |
 |---------|-------------------|-------|
-| **Separate GPU node pools** | `llm-gpu-prefill` (2 × g6.2xlarge) and `llm-gpu-decode` (2 × g6.xlarge) Karpenter NodePools, one L4 per node, capped at 4 nodes each. Tainted, and scaled to zero when idle. Plus an `llm-cpu` pool for the frontend and Mooncake. | [gitops/nodepools/](gitops/nodepools/nodepools.yaml) |
+| **Separate GPU node pools** | `llm-gpu-prefill` (2 × g6.2xlarge) and `llm-gpu-decode` (2 × g6.xlarge) Karpenter NodePools, one L4 per node (same-sized g5 with an A10G when AWS is out of g6), capped at 4 nodes each. Tainted, and scaled to zero when idle. Plus an `llm-cpu` pool for the frontend and Mooncake. | [gitops/nodepools/](gitops/nodepools/nodepools.yaml) |
 | **NVIDIA GPU Operator** | Device plugin, GPU feature discovery, DCGM metrics. Drivers come from the EKS NVIDIA AMI. | [gitops/gpu-operator/](gitops/gpu-operator/gpu-operator.yaml) |
 | **NVIDIA Dynamo** | Operator + `DynamoGraphDeployment`: OpenAI-compatible frontend and KV-aware router | [gitops/dynamo-platform/](gitops/dynamo-platform/dynamo-platform.yaml), [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |
 | **SGLang** | The inference engine inside every prefill and decode worker | [gitops/serving/qwen3-disagg.yaml](gitops/serving/qwen3-disagg.yaml) |

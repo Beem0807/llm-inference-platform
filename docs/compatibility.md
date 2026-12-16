@@ -51,8 +51,8 @@ Dependencies". Digests are of the multi-arch index; the full digests are in
 
 | Pool | Instance | GPU | Nodes | Runs |
 |------|----------|-----|-------|------|
-| `llm-gpu-prefill` | g6.2xlarge (8 vCPU, 32 GiB, 450 GB NVMe) | 1 × L4 24 GB | 2, cap 4 | SGLang prefill, TP=2 |
-| `llm-gpu-decode` | g6.xlarge (4 vCPU, 16 GiB, 250 GB NVMe) | 1 × L4 24 GB | 2, cap 4 | SGLang decode, TP=2 |
+| `llm-gpu-prefill` | g6.2xlarge, or g5.2xlarge as fallback (8 vCPU, 32 GiB, 450 GB NVMe) | 1 × L4 24 GB (g5: A10G 24 GB) | 2, cap 4 | SGLang prefill, TP=2 |
+| `llm-gpu-decode` | g6.xlarge, or g5.xlarge as fallback (4 vCPU, 16 GiB, 250 GB NVMe) | 1 × L4 24 GB (g5: A10G 24 GB) | 2, cap 4 | SGLang decode, TP=2 |
 | `llm-cpu` | r6a/r7a/r6i.large (2 vCPU, 16 GiB) | — | 1–2, cap 2 | Frontend, Mooncake |
 
 - **Prefill is g6.2xlarge for its RAM**, which HiCache's host tier needs
@@ -66,7 +66,16 @@ Dependencies". Digests are of the multi-arch index; the full digests are in
   use a 40 GiB root volume.
 - **Availability.** g6.xlarge and g6.2xlarge are both offered in `ap-south-1a`
   and `ap-south-1b`, the AZs of the platform's private subnets
-  (`describe-instance-type-offerings`).
+  (`describe-instance-type-offerings`). Being offered doesn't mean being in
+  stock: EC2 can return `InsufficientInstanceCapacity` for a type in every AZ
+  at once, and a TP pair's gang then waits for its last node.
+- **g5 fallback.** Each GPU pool also allows the same-sized g5 (g5.2xlarge,
+  g5.xlarge): same vCPU, memory and NVMe, an A10G instead of an L4, and the same
+  G-instance quota. Karpenter launches the cheapest type with capacity, so g6
+  while there is any. A10G has about twice the L4's memory bandwidth (faster
+  decode) but no FP8, which this BF16 setup doesn't use, and costs more per
+  hour. A TP pair can end up on one of each; it works, and runs at the slower
+  GPU's pace.
 - **Quota.** The GPU nodes count against "Running On-Demand G and VT
   instances" (`L-DB2E81BA`, in vCPUs), which is 0 on a new account. The account
   has 32. Serving uses 24 (2 × 8 + 2 × 4); both pools at their caps come to 48.
@@ -521,7 +530,7 @@ that the dashboard JSON parses.
 
 | # | Question | If it fails |
 |---|----------|-------------|
-| V2 | Does Karpenter's `al2023@latest` alias pick the NVIDIA AMI for g6, with a driver new enough for CUDA 13.0? The node's `nvidia.com/cuda.runtime-version.major` label is ≥ 13. | Pin an AMI alias with a newer driver |
+| V2 | Does Karpenter's `al2023@latest` alias pick the NVIDIA AMI for g6 (and g5), with a driver new enough for CUDA 13.0? The node's `nvidia.com/cuda.runtime-version.major` label is ≥ 13. | Pin an AMI alias with a newer driver |
 | V2b | With the GPU Operator's toolkit and CDI off, does the device plugin expose the GPU through the AMI's nvidia runtime? | Turn `cdi.enabled` back on |
 | V3 | Does Karpenter provision nodes for pods held by KAI ([KAI and Karpenter](#kai-and-karpenter))? | Pre-provision the GPU nodes, or drop gang scheduling |
 | V4 | Does NIXL move KV cache between nodes with `UCX_TLS=tcp,cuda_copy`? The decode log shows completed transfers. | Unset `UCX_TLS`, or use `--disaggregation-transfer-backend mooncake` |
